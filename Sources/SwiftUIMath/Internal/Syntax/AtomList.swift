@@ -308,6 +308,9 @@ extension Math {
       let finalizedList = AtomList()
 
       var previousAtom: Atom?
+      // The previous atom that counts when telling a binary operator from a sign. Spaces and style
+      // changes don't: the minus in `\displaystyle -x` still comes first.
+      var previousOperand: Atom?
 
       for atom in atoms {
         let finalizedAtom = atom.finalized
@@ -320,15 +323,16 @@ extension Math {
         }
 
         switch finalizedAtom.type {
-        case .binaryOperator where previousAtom.disallowsFollowingBinaryOperator:
+        case .binaryOperator where previousOperand.disallowsFollowingBinaryOperator:
           finalizedAtom.type = .unaryOperator
         case .relation, .punctuation, .close:
-          if case .binaryOperator = previousAtom?.type {
-            previousAtom?.type = .unaryOperator
+          if case .binaryOperator = previousOperand?.type {
+            previousOperand?.type = .unaryOperator
           }
         case .number:
           if let previousAtom,
             case .number = previousAtom.type,
+            previousAtom.fontStyle == finalizedAtom.fontStyle,
             previousAtom.`subscript` == nil,
             previousAtom.superscript == nil
           {
@@ -341,10 +345,17 @@ extension Math {
 
         finalizedList.append(finalizedAtom)
         previousAtom = finalizedAtom
+
+        switch finalizedAtom.type {
+        case .space, .style:
+          break
+        default:
+          previousOperand = finalizedAtom
+        }
       }
 
-      if let previousAtom, case .binaryOperator = previousAtom.type {
-        previousAtom.type = .unaryOperator
+      if let previousOperand, case .binaryOperator = previousOperand.type {
+        previousOperand.type = .unaryOperator
       }
 
       return finalizedList
