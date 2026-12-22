@@ -172,7 +172,7 @@ struct ParserTests {
       // complex commands
       TestRecord2(
         build: "\\left\\langle x \\right\\rangle", type1: [.inner], number: 0, type2: [.variable],
-        left: "\u{2329}", right: "\u{232A}", result: "\\left< x\\right> "),
+        left: "\u{27E8}", right: "\u{27E9}", result: "\\left< x\\right> "),
       // bars
       TestRecord2(
         build: "\\left| x \\right\\|", type1: [.inner], number: 0, type2: [.variable], left: "|",
@@ -2101,6 +2101,17 @@ struct ParserTests {
 
   // MARK: - High Priority Missing Features Tests
 
+  // Not supported yet. An error is better than leaving the command out.
+  @Test(arguments: [
+    "\\left( \\frac{a}{b} \\middle| \\frac{c}{d} \\right)", "\\big( x \\big)", "\\Big[ y \\Big]",
+    "\\bigg\\{ z \\bigg\\}", "\\Bigg| w \\Bigg|",
+  ])
+  func delimiterSizingIsUnsupported(latex: String) {
+    var error: Math.ParserError?
+    #expect(Math.Parser.build(fromString: latex, error: &error) == nil)
+    #expect(error?.code == .invalidCommand)
+  }
+
   @Test
   func displayStyle() throws {
     // Test \displaystyle and \textstyle commands
@@ -2115,32 +2126,7 @@ struct ParserTests {
       var error: Math.ParserError? = nil
       let list = Math.Parser.build(fromString: latex, error: &error)
 
-      if list == nil || error != nil {
-        return
-      }
-
-      let unwrappedList = try #require(list)
-      #expect(unwrappedList.atoms.count >= 1)
-    }
-  }
-
-  @Test
-  func middleDelimiter() throws {
-    // Test \middle command for delimiters in the middle of expressions
-    let testCases = [
-      ("\\left( \\frac{a}{b} \\middle| \\frac{c}{d} \\right)", "middle pipe"),
-      ("\\left\\{ x \\middle\\| y \\right\\}", "middle double pipe"),
-      ("\\left[ a \\middle\\\\ b \\right]", "middle backslash"),
-    ]
-
-    for (latex, _) in testCases {
-      var error: Math.ParserError? = nil
-      let list = Math.Parser.build(fromString: latex, error: &error)
-
-      if list == nil || error != nil {
-        return
-      }
-
+      #expect(error == nil, "\(latex)")
       let unwrappedList = try #require(list)
       #expect(unwrappedList.atoms.count >= 1)
     }
@@ -2190,30 +2176,6 @@ struct ParserTests {
   }
 
   @Test
-  func manualDelimiterSizing() throws {
-    // Test \big, \Big, \bigg, \Bigg sizing commands
-    let testCases = [
-      ("\\big( x \\big)", "big parentheses"),
-      ("\\Big[ y \\Big]", "Big brackets"),
-      ("\\bigg\\{ z \\bigg\\}", "bigg braces"),
-      ("\\Bigg| w \\Bigg|", "Bigg pipes"),
-      ("\\big< a \\big>", "big angle brackets"),
-    ]
-
-    for (latex, _) in testCases {
-      var error: Math.ParserError? = nil
-      let list = Math.Parser.build(fromString: latex, error: &error)
-
-      if list == nil || error != nil {
-        return
-      }
-
-      let unwrappedList = try #require(list)
-      #expect(unwrappedList.atoms.count >= 1)
-    }
-  }
-
-  @Test
   func spacingCommands() throws {
     // Test fine-tuned spacing commands
     let testCases = [
@@ -2229,10 +2191,7 @@ struct ParserTests {
       var error: Math.ParserError? = nil
       let list = Math.Parser.build(fromString: latex, error: &error)
 
-      if list == nil || error != nil {
-        return
-      }
-
+      #expect(error == nil, "\(latex)")
       let unwrappedList = try #require(list)
       #expect(unwrappedList.atoms.count >= 1)
     }
@@ -2285,13 +2244,9 @@ struct ParserTests {
       var error: Math.ParserError? = nil
       let list = Math.Parser.build(fromString: latex, error: &error)
 
-      // cfrac might be implemented, let's check
-      if list != nil && error == nil {
-        let unwrappedList = try #require(list)
-        #expect(unwrappedList.atoms.count >= 1)
-      } else {
-        return
-      }
+      #expect(error == nil, "\(latex)")
+      let unwrappedList = try #require(list)
+      #expect(unwrappedList.atoms.count >= 1)
     }
   }
 
@@ -2416,10 +2371,7 @@ struct ParserTests {
       var error: Math.ParserError? = nil
       let list = Math.Parser.build(fromString: latex, error: &error)
 
-      if list == nil || error != nil {
-        return
-      }
-
+      #expect(error == nil, "\(latex)")
       let unwrappedList = try #require(list)
       #expect(unwrappedList.atoms.count >= 1)
     }

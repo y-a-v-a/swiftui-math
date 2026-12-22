@@ -58,4 +58,30 @@ struct DisplayProviderTests {
       #expect(display === wrapped, "offset \(offset)")
     }
   }
+
+  // The atoms are cached, so laying them out at one width must not change them for the next.
+  @Test(arguments: ["x^{2n}+e^{\\hat{x}}+a+b", "\\hat{\\alpha\\beta}+\\frac{a}{b}+y+z"])
+  func layoutsDontDependOnEarlierWidths(latex: String) throws {
+    let provider = Math.DisplayProvider()
+    for width in [60, 90, 40, 120] as [CGFloat] {
+      _ = provider.display(for: latex, font: font, style: .text, proposedWidth: width)
+    }
+    let reused = try #require(
+      provider.display(for: latex, font: font, style: .text, proposedWidth: 0))
+    let fresh = try #require(
+      Math.DisplayProvider().display(for: latex, font: font, style: .text, proposedWidth: 0))
+
+    #expect(reused.width == fresh.width)
+    #expect(reused.ascent == fresh.ascent)
+  }
+
+  @Test
+  func invalidExpressionHasNoSize() {
+    let provider = Math.DisplayProvider()
+    for _ in 0..<2 {
+      let size = provider.sizeThatFits(
+        proposedWidth: 100, latex: "\\frac{1", font: font, style: .text)
+      #expect(size == .zero)
+    }
+  }
 }

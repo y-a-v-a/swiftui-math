@@ -16,6 +16,7 @@ extension Math {
       "to": "rightarrow",
       "iff": "Longleftrightarrow",
       "AA": "angstrom",
+      ":": ">",
     ]
 
     static let delimiters: [String: String] = [
@@ -24,8 +25,8 @@ extension Math {
       ")": ")",
       "[": "[",
       "]": "]",
-      "<": "\u{2329}",
-      ">": "\u{232A}",
+      "<": "\u{27E8}",
+      ">": "\u{27E9}",
       "/": "/",
       "\\": "\\",
       "|": "|",
@@ -41,8 +42,8 @@ extension Math {
       "Downarrow": "\u{21D3}",
       "Updownarrow": "\u{21D5}",
       "backslash": "\\",
-      "rangle": "\u{232A}",
-      "langle": "\u{2329}",
+      "rangle": "\u{27E9}",
+      "langle": "\u{27E8}",
       "rbrace": "}",
       "}": "}",
       "{": "{",
@@ -127,7 +128,7 @@ extension Math {
       "omicron": Atom(type: .variable, nucleus: "\u{03BF}"),
       "pi": Atom(type: .variable, nucleus: "\u{03C0}"),
       "rho": Atom(type: .variable, nucleus: "\u{03C1}"),
-      "varsigma": Atom(type: .variable, nucleus: "\u{03C1}"),
+      "varsigma": Atom(type: .variable, nucleus: "\u{03C2}"),
       "sigma": Atom(type: .variable, nucleus: "\u{03C3}"),
       "tau": Atom(type: .variable, nucleus: "\u{03C4}"),
       "upsilon": Atom(type: .variable, nucleus: "\u{03C5}"),
@@ -439,7 +440,16 @@ extension Math {
       "mathbb": .blackboard,
       "mathbfit": .boldItalic,
       "bm": .boldItalic,
+      "boldsymbol": .boldItalic,
       "text": .roman,
+    ]
+
+    /// The space between the column pairs of `aligned`, in mu.
+    static let alignedPairSpace: CGFloat = 18
+
+    /// The font commands that take text, where characters stand for themselves.
+    private static let textCommands: Set<String> = [
+      "text", "textrm", "textbf", "textit", "textsf", "texttt",
     ]
 
     private static let matrixEnvs: [String: [String]] = [
@@ -460,6 +470,10 @@ extension Math {
 
     static func fontStyle(named fontName: String) -> Atom.FontStyle? {
       fontStyles[fontName]
+    }
+
+    static func isTextCommand(_ name: String) -> Bool {
+      textCommands.contains(name)
     }
 
     static func fontName(for style: Atom.FontStyle) -> String {
@@ -535,6 +549,8 @@ extension Math {
         return Atom(type: .ordinary, nucleus: stringValue)
       case _ where supportedAccentedCharacters.keys.contains(ch):
         return atom(fromAccentedCharacter: ch)
+      case _ where !ch.isASCII:
+        return atom(forNonASCIICharacter: ch)
       case _ where ch.utf32 < 0x0021 || ch.utf32 > 0x007E:
         return nil
       case "$", "%", "#", "&", "~", "\'", "^", "_", "{", "}", "\\":
@@ -562,6 +578,49 @@ extension Math {
       default:
         assertionFailure("Unknown ASCII character '\(ch)'. Should have been handled earlier.")
         return nil
+      }
+    }
+
+    /// The atom for a character outside ASCII: `×` is the same as `\times`. Characters without a
+    /// command stand for themselves, as leaving them out would change what the expression says.
+    private static func atom(forNonASCIICharacter ch: Character) -> Atom? {
+      let isInvisible = ch.unicodeScalars.allSatisfy {
+        switch $0.properties.generalCategory {
+        case .control, .format, .spaceSeparator, .lineSeparator, .paragraphSeparator: return true
+        default: return false
+        }
+      }
+      guard !isInvisible else { return nil }
+
+      let nucleus = String(ch)
+      if nucleus == "\u{2212}" {
+        return atom(forCharacter: "-")
+      }
+      if let name = textToLatexSymbolNameValue()[nucleus] {
+        return atom(forLatexSymbol: name)
+      }
+      return Atom(type: .ordinary, nucleus: nucleus)
+    }
+
+    /// The atom for a character inside `\text` and the like. There, a `-` is a hyphen and a `:` is a
+    /// colon, not operators with space around them.
+    static func atom(forTextCharacter ch: Character, fontStyle: Atom.FontStyle) -> Atom {
+      switch ch {
+      case "a"..."z" where ch.isASCII, "A"..."Z" where ch.isASCII:
+        return Atom(type: .variable, nucleus: String(ch))
+      case "0"..."9" where ch.isASCII, ".":
+        return Atom(type: .number, nucleus: String(ch))
+      case "~":
+        return Atom(type: .ordinary, nucleus: "\u{00A0}")
+      case _ where ch.isCollapsibleSpace:
+        return Atom(type: .ordinary, nucleus: " ")
+      default:
+        // The other styles only have unaccented letters, so the accent goes on a styled letter.
+        if fontStyle != .roman, let accent = atom(fromAccentedCharacter: ch) as? Accent {
+          accent.innerList?.atoms.forEach { $0.fontStyle = fontStyle }
+          return accent
+        }
+        return Atom(type: .ordinary, nucleus: String(ch))
       }
     }
 
@@ -708,27 +767,39 @@ extension Math {
             return table
           }
         } else if env == "eqalign" || env == "split" || env == "aligned" {
-          if table.numberOfColumns != 2 {
-            let message = "\(env) environment can only have 2 columns"
+          let columns = table.numberOfColumns
+          let message: String?
+          switch env {
+          case "eqalign" where columns != 2:
+            message = "\(env) environment can only have 2 columns"
+          case "split" where columns > 2:
+            message = "\(env) environment can have 1 or 2 columns"
+          default:
+            message = nil
+          }
+          if let message {
             if error == nil {
               error = ParserError(code: .invalidNumberOfColumns, message: message)
             }
             return nil
           }
 
+          // Pairs of a right and a left aligned column, with space between the pairs
           let spacer = Atom(type: .ordinary, nucleus: "")
+          let pairSpace = Space(amount: alignedPairSpace)
 
           for i in 0..<table.cells.count {
-            if table.cells[i].count >= 2 {
-              table.cells[i][1].insert(spacer, at: 0)
+            for j in table.cells[i].indices.dropFirst() {
+              table.cells[i][j].insert(j.isMultiple(of: 2) ? pairSpace : spacer, at: 0)
             }
           }
 
           table.interRowAdditionalSpacing = 1
           table.interColumnSpacing = 0
 
-          table.setAlignment(.right, forColumn: 0)
-          table.setAlignment(.left, forColumn: 1)
+          for column in 0..<columns {
+            table.setAlignment(column.isMultiple(of: 2) ? .right : .left, forColumn: column)
+          }
 
           return table
         } else if env == "displaylines" || env == "gather" {

@@ -72,9 +72,9 @@ extension Math {
         return nil
       }
 
-      guard CTFontManagerRegisterGraphicsFont(graphicsFont, nil) else {
-        return nil
-      }
+      // This fails if the app has already registered a font with the same name, which is fine: the
+      // fonts are created from the graphics font, not from the name.
+      _ = CTFontManagerRegisterGraphicsFont(graphicsFont, nil)
 
       cache.graphicsFonts[name] = graphicsFont
       cache.tables[name] = table

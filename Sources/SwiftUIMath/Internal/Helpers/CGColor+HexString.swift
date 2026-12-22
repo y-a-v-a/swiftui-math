@@ -2,13 +2,15 @@ import CoreGraphics
 import Foundation
 
 extension CGColor {
+  /// Creates a color from `#rgb` or `#rrggbb`. Anything else isn't a color.
   static func fromHexString(_ hexString: String) -> CGColor? {
-    guard !hexString.isEmpty, hexString.hasPrefix("#") else { return nil }
+    var digits = String(hexString.dropFirst())
+    guard hexString.hasPrefix("#"), digits.allSatisfy(\.isHexDigit) else { return nil }
 
-    var rgbValue = UInt64(0)
-    let scanner = Scanner(string: hexString)
-    scanner.charactersToBeSkipped = CharacterSet(charactersIn: "#")
-    guard scanner.scanHexInt64(&rgbValue) else { return nil }
+    if digits.count == 3 {
+      digits = digits.map { "\($0)\($0)" }.joined()
+    }
+    guard digits.count == 6, let rgbValue = UInt32(digits, radix: 16) else { return nil }
 
     return CGColor(
       srgbRed: CGFloat((rgbValue & 0xFF0000) >> 16) / 255.0,

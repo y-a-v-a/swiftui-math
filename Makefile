@@ -30,7 +30,7 @@ test-watchos:
 	xcodebuild test -scheme swiftui-math -destination platform="$(PLATFORM_WATCHOS)"
 
 test-visionos:
-	@echo "Testing visionOS $(PLATFORM_VISIONOS)..."
+	@echo "Testing visionOS $(VISIONOS_VERSION)..."
 	xcodebuild test -scheme swiftui-math -destination platform="$(PLATFORM_VISIONOS)"
 
 format:

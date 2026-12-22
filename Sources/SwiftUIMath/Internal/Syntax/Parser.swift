@@ -17,6 +17,8 @@ extension Math {
       case invalidNumberOfColumns
       case internalError
       case invalidLimits
+      case invalidAlignment
+      case nestingTooDeep
     }
 
     let code: Code
@@ -50,10 +52,18 @@ extension Math {
     var currentInnerAtom: Inner?
     var currentEnvironment: Environment?
     var currentFontStyle: Atom.FontStyle
-    var spacesAllowed: Bool
+    var isTextMode: Bool
+    var nestingDepth = 0
     var mode: Mode = .display
 
     var error: ParserError?
+
+    /// How deep braces, arguments and environments can nest.
+    ///
+    /// Parsing, typesetting and drawing all recurse, so without a limit a deeply nested string
+    /// overflows the stack, and that can't be caught. An argument in braces counts twice. The limit
+    /// leaves room to spare on a 512 KB thread, the smallest stack Apple platforms hand out.
+    static let maximumNestingDepth = 50
 
     // MARK: - Character-handling routines
 
@@ -77,7 +87,7 @@ extension Math {
       }
     }
 
-    // Peek at next command without consuming it (for \not lookahead)
+    // Peek at next command or character without consuming it (for \not lookahead)
     mutating func peekNextCommand() -> String {
       let savedIndex = currentCharIndex
       skipSpaces()
@@ -93,7 +103,7 @@ extension Math {
       if char == "\\" {
         command = readCommand()
       } else {
-        command = ""
+        command = String(char)
       }
 
       // Restore position
@@ -169,7 +179,7 @@ extension Math {
       self.string = string
       self.currentCharIndex = string.startIndex
       self.currentFontStyle = .default
-      self.spacesAllowed = false
+      self.isTextMode = false
     }
 
     // MARK: - Delimiter Detection
@@ -271,7 +281,23 @@ extension Math {
       self.buildInternal(oneCharOnly, stopChar: nil)
     }
 
+    /// Builds the list up to a closing brace or bracket. These hide the table they are in: a `\\` or
+    /// `&` inside them starts a table of its own instead of ending the current cell.
+    mutating func buildGroup(stopChar stop: Character) -> AtomList? {
+      let oldEnvironment = currentEnvironment
+      currentEnvironment = nil
+      defer { currentEnvironment = oldEnvironment }
+      return self.buildInternal(false, stopChar: stop)
+    }
+
     mutating func buildInternal(_ oneCharOnly: Bool, stopChar stop: Character?) -> AtomList? {
+      nestingDepth += 1
+      defer { nestingDepth -= 1 }
+      guard nestingDepth <= Self.maximumNestingDepth else {
+        self.setError(.nestingTooDeep, message: "Nested too deeply")
+        return nil
+      }
+
       let list = AtomList()
       assert(!(oneCharOnly && stop != nil), "Cannot set both oneCharOnly and stopChar.")
       var prevAtom: Atom? = nil
@@ -279,6 +305,7 @@ extension Math {
         if error != nil { return nil }  // If there is an error thus far then bail out.
 
         var atom: Atom? = nil
+        let charIndex = self.currentCharIndex
         let char = self.nextCharacter()
 
         if oneCharOnly {
@@ -320,7 +347,7 @@ extension Math {
           continue
         } else if char == "{" {
           // this puts us in a recursive routine, and sets oneCharOnly to false and no stop character
-          if let subList = self.buildInternal(false, stopChar: "}") {
+          if let subList = self.buildGroup(stopChar: "}") {
             prevAtom = subList.atoms.last
             list.append(contentsOf: subList)
             if oneCharOnly {
@@ -331,7 +358,6 @@ extension Math {
         } else if char == "}" {
           // \ means a command
           assert(!oneCharOnly, "This should have been handled before")
-          assert(stop == nil, "This should have been handled before")
           // Special case: } terminates implicit table (name == nil) created by \\
           // This happens when \\ is used inside braces: \substack{a \\ b}
           if self.currentEnvironment != nil && self.currentEnvironment!.name == nil {
@@ -339,12 +365,17 @@ extension Math {
             self.currentEnvironment!.ended = true
             return list
           }
-          // We encountered a closing brace when there is no stop set, that means there was no
+          // We encountered a closing brace when we aren't looking for one, that means there was no
           // corresponding opening brace.
           self.setError(.mismatchedBraces, message: "Mismatched braces.")
           return nil
         } else if char == "\\" {
           let command = readCommand()
+          if oneCharOnly && Self.isStopCommand(command) {
+            // The argument is missing. The command that ends the list is meant for the caller.
+            self.currentCharIndex = charIndex
+            return list
+          }
           let done = stopCommand(command, list: list, stopChar: stop)
           if done != nil {
             return done
@@ -356,15 +387,15 @@ extension Math {
           }
 
           if let fontStyle = AtomFactory.fontStyle(named: command) {
-            let oldSpacesAllowed = spacesAllowed
-            // Text has special consideration where it allows spaces without escaping.
-            spacesAllowed = command == "text"
+            let oldTextMode = isTextMode
+            // Text has special consideration where characters stand for themselves.
+            isTextMode = AtomFactory.isTextCommand(command)
             let oldFontStyle = currentFontStyle
             currentFontStyle = fontStyle
             if let sublist = self.buildInternal(true) {
               // Restore the font style.
               currentFontStyle = oldFontStyle
-              spacesAllowed = oldSpacesAllowed
+              isTextMode = oldTextMode
 
               prevAtom = sublist.atoms.last
               list.append(contentsOf: sublist)
@@ -396,21 +427,18 @@ extension Math {
               return nil
             }
           }
-        } else if spacesAllowed && char == " " {
-          // If spaces are allowed then spaces do not need escaping with a \ before being used.
-          atom = AtomFactory.atom(forLatexSymbol: " ")
+        } else if isTextMode {
+          if char.isCollapsibleSpace {
+            // The space between a command and its argument isn't part of the text.
+            if oneCharOnly { continue }
+            self.skipCollapsibleSpaces()
+          }
+          atom = AtomFactory.atom(forTextCharacter: char, fontStyle: currentFontStyle)
         } else {
           atom = AtomFactory.atom(forCharacter: char)
           if atom == nil {
-            // Not a recognized character in standard math mode
-            // In text mode (spacesAllowed && roman style), accept any Unicode character for fallback font support
-            // This enables Chinese, Japanese, Korean, emoji, etc. in \text{} commands
-            if spacesAllowed && currentFontStyle == .roman {
-              atom = Atom(type: .ordinary, nucleus: String(char))
-            } else {
-              // In math mode or non-text commands, skip unrecognized characters
-              continue
-            }
+            // White space and characters like `$` don't show up in math mode
+            continue
           }
         }
 
@@ -524,22 +552,23 @@ extension Math {
               for i in 0..<table.numberOfRows {
                 let row = table.cells[i]
                 for j in 0..<row.count {
-                  let cell = row[j]
+                  var cell = row[j]
                   if table.environment == "matrix" {
                     if cell.atoms.count >= 1 && cell.atoms[0].type == Math.AtomType.style {
-                      // remove first atom
-                      cell.atoms.removeFirst()
+                      // leave out the first atom
+                      cell = AtomList(atoms: Array(cell.atoms.dropFirst()))
                     }
                   }
                   if table.environment == "eqalign" || table.environment == "aligned"
                     || table.environment == "split"
                   {
-                    if j == 1 && cell.atoms.count >= 1
-                      && cell.atoms[0].type == Math.AtomType.ordinary
-                      && cell.atoms[0].nucleus.count == 0
-                    {
-                      // remove empty nucleus added for spacing
-                      cell.atoms.removeFirst()
+                    let isSpacer =
+                      cell.atoms.first?.type == .ordinary && cell.atoms[0].nucleus.isEmpty
+                    let isPairSpace =
+                      (cell.atoms.first as? Space)?.amount == AtomFactory.alignedPairSpace
+                    if j > 0 && (j.isMultiple(of: 2) ? isPairSpace : isSpacer) {
+                      // leave out what was added for spacing
+                      cell = AtomList(atoms: Array(cell.atoms.dropFirst()))
                     }
                   }
                   str += atomListToString(cell)
@@ -659,18 +688,14 @@ extension Math {
         let frac = Fraction()
         frac.isContinuedFraction = true
 
-        // Parse optional alignment parameter [l], [r], [c]
-        skipSpaces()
-        if hasCharacters && string[currentCharIndex] == "[" {
-          _ = nextCharacter()  // consume '['
-          let alignmentChar = nextCharacter()
-          if alignmentChar == "l" || alignmentChar == "r" || alignmentChar == "c" {
-            frac.alignment = String(alignmentChar)
-          }
-          // Consume closing ']'
-          if hasCharacters && string[currentCharIndex] == "]" {
-            _ = nextCharacter()
-          }
+        // Optional alignment parameter [l], [r], [c]
+        switch self.readOptionalAlignment() {
+        case .left: frac.alignment = "l"
+        case .right: frac.alignment = "r"
+        case .center, nil: break
+        }
+        if self.error != nil {
+          return nil
         }
 
         frac.numerator = self.buildInternal(true)
@@ -722,7 +747,7 @@ extension Math {
         let ch = self.nextCharacter()
         if ch == "[" {
           // special handling for sqrt[degree]{radicand}
-          rad.degree = self.buildInternal(false, stopChar: "]")
+          rad.degree = self.buildGroup(stopChar: "]")
           rad.radicand = self.buildInternal(true)
         } else {
           self.unlookCharacter()
@@ -789,10 +814,20 @@ extension Math {
         return table
       } else if command == "begin" {
         let env = self.readEnvironment()
-        if env == nil {
+        guard let env else {
           return nil
         }
-        let table = self.buildTable(environment: env, firstList: nil, isRow: false)
+        // Starred matrix environments take an optional alignment
+        let alignment = env.hasSuffix("*") ? self.readOptionalAlignment() : nil
+        if self.error != nil {
+          return nil
+        }
+        let table = self.buildTable(
+          environment: env,
+          alignment: alignment,
+          firstList: nil,
+          isRow: false
+        )
         return table
       } else if command == "color" {
         // A color command has 2 arguments
@@ -856,7 +891,7 @@ extension Math {
           self.consumeNextCommand()  // Remove base symbol from stream
           return Atom(type: .relation, nucleus: negatedUnicode)
         } else {
-          let errorMessage = "Unsupported \\not\\\(nextCommand) combination"
+          let errorMessage = "Unsupported \\not combination: \(nextCommand)"
           self.setError(.invalidCommand, message: errorMessage)
           return nil
         }
@@ -923,6 +958,11 @@ extension Math {
       ]
     }
 
+    /// Whether `stopCommand` ends the current list for a command.
+    static func isStopCommand(_ command: String) -> Bool {
+      ["right", "\\", "cr", "end"].contains(command) || fractionCommands[command] != nil
+    }
+
     mutating func stopCommand(_ command: String, list: AtomList, stopChar: Character?) -> AtomList?
     {
       if command == "right" {
@@ -957,6 +997,9 @@ extension Math {
         fracList.append(frac)
         return fracList
       } else if command == "\\" || command == "cr" {
+        if command == "\\" {
+          self.skipRowSpacing()
+        }
         if currentEnvironment != nil {
           // Stop the current list and increment the row count
           currentEnvironment!.numberOfRows += 1
@@ -1021,149 +1064,6 @@ extension Math {
       }
     }
 
-    mutating func atom(forCommand command: String) -> Atom? {
-      if let atom = AtomFactory.atom(forLatexSymbol: command) {
-        return atom
-      }
-      if let accent = AtomFactory.accent(withName: command) {
-        accent.innerList = self.buildInternal(true)
-        return accent
-      } else if command == "frac" {
-        let frac = Fraction()
-        frac.numerator = self.buildInternal(true)
-        frac.denominator = self.buildInternal(true)
-        return frac
-      } else if command == "cfrac" {
-        let frac = Fraction()
-        frac.isContinuedFraction = true
-
-        // Parse optional alignment parameter [l], [r], [c]
-        skipSpaces()
-        if hasCharacters && string[currentCharIndex] == "[" {
-          _ = nextCharacter()  // consume '['
-          let alignmentChar = nextCharacter()
-          if alignmentChar == "l" || alignmentChar == "r" || alignmentChar == "c" {
-            frac.alignment = String(alignmentChar)
-          }
-          // Consume closing ']'
-          if hasCharacters && string[currentCharIndex] == "]" {
-            _ = nextCharacter()
-          }
-        }
-
-        frac.numerator = self.buildInternal(true)
-        frac.denominator = self.buildInternal(true)
-        return frac
-      } else if command == "dfrac" {
-        // Display-style fraction command has 2 arguments
-        let frac = Fraction()
-        let numerator = self.buildInternal(true)
-        let denominator = self.buildInternal(true)
-
-        // Prepend \displaystyle to force display mode rendering
-        let displayStyle = Style(level: .display)
-        numerator?.insert(displayStyle, at: 0)
-        denominator?.insert(displayStyle, at: 0)
-
-        frac.numerator = numerator
-        frac.denominator = denominator
-        return frac
-      } else if command == "tfrac" {
-        // Text-style fraction command has 2 arguments
-        let frac = Fraction()
-        let numerator = self.buildInternal(true)
-        let denominator = self.buildInternal(true)
-
-        // Prepend \textstyle to force text mode rendering
-        let textStyle = Style(level: .text)
-        numerator?.insert(textStyle, at: 0)
-        denominator?.insert(textStyle, at: 0)
-
-        frac.numerator = numerator
-        frac.denominator = denominator
-        return frac
-      } else if command == "binom" {
-        let frac = Fraction(hasRule: false)
-        frac.numerator = self.buildInternal(true)
-        frac.denominator = self.buildInternal(true)
-        frac.leftDelimiter = "("
-        frac.rightDelimiter = ")"
-        return frac
-      } else if command == "sqrt" {
-        let rad = Radical()
-        let char = self.nextCharacter()
-        if char == "[" {
-          rad.degree = self.buildInternal(false, stopChar: "]")
-          rad.radicand = self.buildInternal(true)
-        } else {
-          self.unlookCharacter()
-          rad.radicand = self.buildInternal(true)
-        }
-        return rad
-      } else if command == "left" {
-        let oldInner = self.currentInnerAtom
-        self.currentInnerAtom = Inner()
-        self.currentInnerAtom?.leftBoundary = self.getBoundaryAtom("left")
-        if self.currentInnerAtom?.leftBoundary == nil {
-          return nil
-        }
-        self.currentInnerAtom!.innerList = self.buildInternal(false)
-        if self.currentInnerAtom?.rightBoundary == nil {
-          self.setError(.missingRight, message: "Missing \\right")
-          return nil
-        }
-        let newInner = self.currentInnerAtom
-        currentInnerAtom = oldInner
-        return newInner
-      } else if command == "overline" {
-        let over = Overline()
-        over.innerList = self.buildInternal(true)
-
-        return over
-      } else if command == "underline" {
-        let under = Underline()
-        under.innerList = self.buildInternal(true)
-
-        return under
-      } else if command == "begin" {
-        if let env = self.readEnvironment() {
-          // Check if this is a starred matrix environment and read optional alignment
-          var alignment: Table.ColumnAlignment? = nil
-          if env.hasSuffix("*") {
-            alignment = self.readOptionalAlignment()
-            if self.error != nil {
-              return nil
-            }
-          }
-
-          let table = self.buildTable(
-            environment: env,
-            alignment: alignment,
-            firstList: nil,
-            isRow: false
-          )
-          return table
-        } else {
-          return nil
-        }
-      } else if command == "color" {
-        // A color command has 2 arguments
-        let mathColor = Color()
-        mathColor.colorString = self.readColor()!
-        mathColor.innerList = self.buildInternal(true)
-        return mathColor
-      } else if command == "colorbox" {
-        // A color command has 2 arguments
-        let mathColorbox = ColorBox()
-        mathColorbox.colorString = self.readColor()!
-        mathColorbox.innerList = self.buildInternal(true)
-        return mathColorbox
-      } else {
-        self.setError(.invalidCommand, message: "Invalid command \\\(command)")
-        return nil
-      }
-    }
-
     mutating func readEnvironment() -> String? {
       if !self.expectCharacter("{") {
         // We didn't find an opening brace, so no env found.
@@ -1172,7 +1072,7 @@ extension Math {
       }
 
       self.skipSpaces()
-      let env = self.readString()
+      let env = self.readName(allowsStar: true)
 
       if !self.expectCharacter("}") {
         // We didn"t find an closing brace, so invalid format.
@@ -1182,7 +1082,7 @@ extension Math {
       return env
     }
 
-    /// Reads optional alignment parameter for starred matrix environments: [r], [l], or [c]
+    /// Reads the optional alignment of a starred matrix environment or `\cfrac`: [r], [l], or [c]
     mutating func readOptionalAlignment() -> Table.ColumnAlignment? {
       self.skipSpaces()
 
@@ -1211,7 +1111,7 @@ extension Math {
         alignment = .right
       default:
         self.setError(
-          .invalidEnvironment,
+          .invalidAlignment,
           message: "Invalid alignment specifier: \(alignChar). Must be l, c, or r"
         )
         return nil
@@ -1277,6 +1177,13 @@ extension Math {
         return nil
       }
 
+      // A `\\` after the last row ends that row, it doesn't start another one.
+      if rows.count > 1, let lastRow = rows.last,
+        lastRow.isEmpty || (lastRow.count == 1 && lastRow[0].atoms.isEmpty)
+      {
+        rows.removeLast()
+      }
+
       var error: ParserError? = self.error
       let table = AtomFactory.table(
         withEnvironment: currentEnvironment?.name, alignment: currentEnvironment?.alignment,
@@ -1324,7 +1231,7 @@ extension Math {
     }
 
     mutating func readCommand() -> String {
-      let singleChars = "{}$#%_| ,>;!\\"
+      let singleChars = "{}$#%&_| ,>:;!\\"
       if self.hasCharacters {
         let char = self.nextCharacter()
         if singleChars.firstIndex(of: char) != nil {
@@ -1333,15 +1240,16 @@ extension Math {
           self.unlookCharacter()
         }
       }
-      return self.readString()
+      return self.readName(allowsStar: false)
     }
 
-    mutating func readString() -> String {
-      // a string of all upper and lower case characters (and asterisks for starred environments)
+    /// Reads the name of a command or an environment. Only environment names can have a star:
+    /// `\pi*r` is a product.
+    mutating func readName(allowsStar: Bool) -> String {
       var output = ""
       while self.hasCharacters {
         let char = self.nextCharacter()
-        if char.isLowercase || char.isUppercase || char == "*" {
+        if (char.isASCII && char.isLetter) || (allowsStar && char == "*") {
           output.append(char)
         } else {
           self.unlookCharacter()
@@ -1349,6 +1257,21 @@ extension Math {
         }
       }
       return output
+    }
+
+    /// Skips the optional length after a `\\`, as in `\\[6pt]`. Rows have a fixed spacing, so the
+    /// length has no effect, but it isn't content either. Brackets with anything else are content.
+    mutating func skipRowSpacing() {
+      let length = /\[\s*[+-]?(\d+\.?\d*|\.\d+)\s*(pt|em|ex|mu|mm|cm|in|pc|bp|dd|cc|sp)\s*\]/
+      if let match = string[currentCharIndex...].prefixMatch(of: length) {
+        currentCharIndex = match.range.upperBound
+      }
+    }
+
+    mutating func skipCollapsibleSpaces() {
+      while self.hasCharacters && string[currentCharIndex].isCollapsibleSpace {
+        currentCharIndex = string.index(after: currentCharIndex)
+      }
     }
   }
 }

@@ -15,6 +15,28 @@ struct AtomListTests {
     try assertFinalizedAtomListContents(list.finalized)
   }
 
+  @Test(arguments: [
+    "-x", "\\,-x", "\\displaystyle -x", "x=\\,-1", "x=\\textstyle -1", "(\\;-1", "a+\\,-1",
+  ])
+  func signAfterNoOperandIsUnary(latex: String) throws {
+    let list = try #require(Math.Parser.build(fromString: latex)).finalized
+    let sign = try #require(list.atoms.last { $0.nucleus == "\u{2212}" })
+    #expect(sign.type == .unaryOperator || sign.type == .ordinary)
+  }
+
+  @Test(arguments: ["a-1", "a\\,-1", "a\\displaystyle -1", ")-1"])
+  func signAfterAnOperandIsBinary(latex: String) throws {
+    let list = try #require(Math.Parser.build(fromString: latex)).finalized
+    #expect(list.atoms.contains { $0.nucleus == "\u{2212}" && $0.type == .binaryOperator })
+  }
+
+  @Test
+  func numbersInDifferentFontsStayApart() throws {
+    let list = try #require(Math.Parser.build(fromString: "\\mathbf{12}34")).finalized
+    #expect(list.atoms.map(\.nucleus) == ["12", "34"])
+    #expect(list.atoms.map(\.fontStyle) == [.bold, .default])
+  }
+
   @Test
   func appendsAtomsInOrder() {
     let list = Math.AtomList()

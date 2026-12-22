@@ -2,32 +2,43 @@ import CoreGraphics
 import CoreText
 import Foundation
 
+extension Math {
+  struct DrawingStyle {
+    var foregroundColor: CGColor
+
+    /// Whether to fill the box of a `\colorbox`. When the drawing is used as a mask that would hide
+    /// what's inside it.
+    var fillsBackgrounds = true
+  }
+}
+
 extension CGContext {
-  func draw(_ displayNode: Math.DisplayNode, foregroundColor: CGColor) {
-    let foregroundColor =
+  func draw(_ displayNode: Math.DisplayNode, style: Math.DrawingStyle) {
+    var style = style
+    style.foregroundColor =
       displayNode.localTextColor
       ?? displayNode.textColor
-      ?? foregroundColor
+      ?? style.foregroundColor
 
     switch displayNode {
     case let list as Math.DisplayList:
-      draw(list, foregroundColor: foregroundColor)
+      draw(list, style: style)
     case let textRun as Math.DisplayTextRun:
-      draw(textRun, foregroundColor: foregroundColor)
+      draw(textRun, style: style)
     case let glyph as Math.DisplayGlyph:
-      draw(glyph, foregroundColor: foregroundColor)
+      draw(glyph, style: style)
     case let glyphRun as Math.DisplayGlyphRun:
-      draw(glyphRun, foregroundColor: foregroundColor)
+      draw(glyphRun, style: style)
     case let fraction as Math.DisplayFraction:
-      draw(fraction, foregroundColor: foregroundColor)
+      draw(fraction, style: style)
     case let radical as Math.DisplayRadical:
-      draw(radical, foregroundColor: foregroundColor)
+      draw(radical, style: style)
     case let line as Math.DisplayLine:
-      draw(line, foregroundColor: foregroundColor)
+      draw(line, style: style)
     case let largeOperator as Math.DisplayLargeOperator:
-      draw(largeOperator, foregroundColor: foregroundColor)
+      draw(largeOperator, style: style)
     case let accent as Math.DisplayAccent:
-      draw(accent, foregroundColor: foregroundColor)
+      draw(accent, style: style)
     default:
       break
     }
@@ -35,30 +46,37 @@ extension CGContext {
 }
 
 extension CGContext {
-  private func draw(_ list: Math.DisplayList, foregroundColor: CGColor) {
+  private func draw(_ list: Math.DisplayList, style: Math.DrawingStyle) {
     saveGState()
 
     translateBy(x: list.position.x, y: list.position.y)
     textPosition = .zero
 
+    if style.fillsBackgrounds, let backgroundColor = list.localBackgroundColor {
+      setFillColor(backgroundColor)
+      fill(
+        CGRect(
+          x: 0, y: -list.descent, width: list.width, height: list.ascent + list.descent))
+    }
+
     for child in list.children {
-      draw(child, foregroundColor: foregroundColor)
+      draw(child, style: style)
     }
 
     restoreGState()
   }
 
-  private func draw(_ textRun: Math.DisplayTextRun, foregroundColor: CGColor) {
+  private func draw(_ textRun: Math.DisplayTextRun, style: Math.DrawingStyle) {
     let line = CTLineCreateWithAttributedString(textRun.attributedString)
 
     saveGState()
-    setFillColor(foregroundColor)
+    setFillColor(style.foregroundColor)
     textPosition = textRun.position
     CTLineDraw(line, self)
     restoreGState()
   }
 
-  private func draw(_ glyph: Math.DisplayGlyph, foregroundColor: CGColor) {
+  private func draw(_ glyph: Math.DisplayGlyph, style: Math.DrawingStyle) {
     guard let platformFont = Math.PlatformFont(font: glyph.font) else {
       return
     }
@@ -68,7 +86,7 @@ extension CGContext {
     translateBy(x: glyph.position.x, y: glyph.position.y - glyph.shiftDown)
     textPosition = .zero
 
-    setFillColor(foregroundColor)
+    setFillColor(style.foregroundColor)
 
     var cgGlyph = CGGlyph(glyph.glyph)
     var pos = CGPoint.zero
@@ -77,7 +95,7 @@ extension CGContext {
     restoreGState()
   }
 
-  private func draw(_ glyphRun: Math.DisplayGlyphRun, foregroundColor: CGColor) {
+  private func draw(_ glyphRun: Math.DisplayGlyphRun, style: Math.DrawingStyle) {
     guard let platformFont = Math.PlatformFont(font: glyphRun.font) else {
       return
     }
@@ -87,7 +105,7 @@ extension CGContext {
     translateBy(x: glyphRun.position.x, y: glyphRun.position.y - glyphRun.shiftDown)
     textPosition = .zero
 
-    setFillColor(foregroundColor)
+    setFillColor(style.foregroundColor)
 
     var glyphs = glyphRun.glyphs.map { CGGlyph($0) }
     var positions = glyphRun.offsets.map { CGPoint(x: 0, y: $0) }
@@ -96,12 +114,12 @@ extension CGContext {
     restoreGState()
   }
 
-  private func draw(_ fraction: Math.DisplayFraction, foregroundColor: CGColor) {
+  private func draw(_ fraction: Math.DisplayFraction, style: Math.DrawingStyle) {
     if let numerator = fraction.numerator {
-      draw(numerator, foregroundColor: foregroundColor)
+      draw(numerator, style: style)
     }
     if let denominator = fraction.denominator {
-      draw(denominator, foregroundColor: foregroundColor)
+      draw(denominator, style: style)
     }
 
     guard fraction.lineThickness > 0 else {
@@ -110,7 +128,7 @@ extension CGContext {
 
     saveGState()
 
-    setStrokeColor(foregroundColor)
+    setStrokeColor(style.foregroundColor)
     setLineWidth(fraction.lineThickness)
 
     let lineStart = CGPoint(
@@ -129,24 +147,24 @@ extension CGContext {
     restoreGState()
   }
 
-  private func draw(_ radical: Math.DisplayRadical, foregroundColor: CGColor) {
+  private func draw(_ radical: Math.DisplayRadical, style: Math.DrawingStyle) {
     if let radicand = radical.radicand {
-      draw(radicand, foregroundColor: foregroundColor)
+      draw(radicand, style: style)
     }
     if let degree = radical.degree {
-      draw(degree, foregroundColor: foregroundColor)
+      draw(degree, style: style)
     }
 
     saveGState()
 
-    setStrokeColor(foregroundColor)
-    setFillColor(foregroundColor)
+    setStrokeColor(style.foregroundColor)
+    setFillColor(style.foregroundColor)
 
     translateBy(x: radical.position.x + radical.radicalShift, y: radical.position.y)
     textPosition = .zero
 
     if let radicalGlyph = radical.radicalGlyph {
-      draw(radicalGlyph, foregroundColor: foregroundColor)
+      draw(radicalGlyph, style: style)
     }
 
     let heightFromTop = radical.topKern
@@ -167,14 +185,14 @@ extension CGContext {
     restoreGState()
   }
 
-  private func draw(_ line: Math.DisplayLine, foregroundColor: CGColor) {
+  private func draw(_ line: Math.DisplayLine, style: Math.DrawingStyle) {
     if let inner = line.inner {
-      draw(inner, foregroundColor: foregroundColor)
+      draw(inner, style: style)
     }
 
     saveGState()
 
-    setStrokeColor(foregroundColor)
+    setStrokeColor(style.foregroundColor)
     setLineWidth(line.lineThickness)
 
     let lineStart = CGPoint(x: line.position.x, y: line.position.y + line.lineShiftUp)
@@ -187,21 +205,21 @@ extension CGContext {
     restoreGState()
   }
 
-  private func draw(_ largeOperator: Math.DisplayLargeOperator, foregroundColor: CGColor) {
+  private func draw(_ largeOperator: Math.DisplayLargeOperator, style: Math.DrawingStyle) {
     if let upperLimit = largeOperator.upperLimit {
-      draw(upperLimit, foregroundColor: foregroundColor)
+      draw(upperLimit, style: style)
     }
     if let lowerLimit = largeOperator.lowerLimit {
-      draw(lowerLimit, foregroundColor: foregroundColor)
+      draw(lowerLimit, style: style)
     }
     if let nucleus = largeOperator.nucleus {
-      draw(nucleus, foregroundColor: foregroundColor)
+      draw(nucleus, style: style)
     }
   }
 
-  private func draw(_ accent: Math.DisplayAccent, foregroundColor: CGColor) {
+  private func draw(_ accent: Math.DisplayAccent, style: Math.DrawingStyle) {
     if let accentee = accent.accentee {
-      draw(accentee, foregroundColor: foregroundColor)
+      draw(accentee, style: style)
     }
 
     guard let accentGlyph = accent.accent else {
@@ -212,7 +230,7 @@ extension CGContext {
 
     translateBy(x: accent.position.x, y: accent.position.y)
     textPosition = .zero
-    draw(accentGlyph, foregroundColor: foregroundColor)
+    draw(accentGlyph, style: style)
 
     restoreGState()
   }

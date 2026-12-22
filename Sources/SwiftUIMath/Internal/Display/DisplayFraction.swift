@@ -8,6 +8,9 @@ extension Math {
 
     var numeratorUp: CGFloat = 0 { didSet { updateNumeratorPosition() } }
     var denominatorDown: CGFloat = 0 { didSet { updateDenominatorPosition() } }
+    var numeratorAlignment: Math.Table.ColumnAlignment = .center {
+      didSet { updateNumeratorPosition() }
+    }
     var linePosition: CGFloat = 0
     var lineThickness: CGFloat = 0
 
@@ -51,10 +54,14 @@ extension Math {
 
     private func updateNumeratorPosition() {
       guard let numerator else { return }
-      numerator.position = CGPoint(
-        x: position.x + (width - numerator.width) / 2,
-        y: position.y + numeratorUp
-      )
+      let space = width - numerator.width
+      let offset: CGFloat
+      switch numeratorAlignment {
+      case .left: offset = 0
+      case .center: offset = space / 2
+      case .right: offset = space
+      }
+      numerator.position = CGPoint(x: position.x + offset, y: position.y + numeratorUp)
     }
   }
 }
