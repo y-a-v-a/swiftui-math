@@ -13,12 +13,18 @@ struct MathRenderingTests {
   private static let fontSizes: [CGFloat] = [16, 17.6, 20, 24, 40]
   private static let offsets: [CGFloat] = [0, 0.3, 0.6]
 
-  private func view(_ latex: String, fontSize: CGFloat = 40, offset: CGFloat = 0) -> some View {
+  private func view(
+    _ latex: String,
+    fontSize: CGFloat = 40,
+    offset: CGFloat = 0,
+    renderingMode: Math.RenderingMode = .monochrome
+  ) -> some View {
     HStack(spacing: 0) {
       Color.clear.frame(width: offset, height: 1)
       Math(latex)
         .mathFont(Math.Font(name: .latinModern, size: fontSize))
         .mathTypesettingStyle(.text)
+        .mathRenderingMode(renderingMode)
         .fixedSize()
     }
     .foregroundStyle(Color.black)
@@ -46,9 +52,14 @@ struct MathRenderingTests {
   }
 
   private func bitmapImage(
-    _ latex: String, fontSize: CGFloat, offset: CGFloat, scale: CGFloat
+    _ latex: String,
+    fontSize: CGFloat,
+    offset: CGFloat,
+    scale: CGFloat,
+    renderingMode: Math.RenderingMode = .monochrome
   ) throws -> Ink {
-    let renderer = ImageRenderer(content: view(latex, fontSize: fontSize, offset: offset))
+    let renderer = ImageRenderer(
+      content: view(latex, fontSize: fontSize, offset: offset, renderingMode: renderingMode))
     renderer.scale = scale
     let image = try #require(renderer.cgImage)
     let size = CGSize(width: image.width, height: image.height)
@@ -75,12 +86,23 @@ struct MathRenderingTests {
 
   // Glyphs leave most of their bounding box empty; a block left by a mask that didn't apply
   // doesn't. `\frac{1}` is the sharpest case: its empty denominator has no ink at all.
-  @Test(arguments: ["r^2", "x^2", "a_i", "E = mc^2", "\\frac{1}", "\\sin x"])
+  @Test(arguments: [
+    "r^2", "x^2", "a_i", "E = mc^2", "\\frac{1}", "\\sin x",
+    // Monochrome rendering uses the drawing as a mask, where a background would hide the content.
+    "\\colorbox{#000000}{x}",
+  ])
   func pdfOutputHasNoSolidBlocks(latex: String) throws {
     for offset in Self.offsets {
       let ink = try pdfImage(latex, offset: offset)
       #expect(ink.largestSolidSquare < ink.height / 3, "\(latex), offset \(offset)")
     }
+  }
+
+  @Test
+  func colorBoxHasABackgroundInMulticolor() throws {
+    let ink = try bitmapImage(
+      "\\colorbox{#000000}{x}", fontSize: 40, offset: 0, scale: 2, renderingMode: .multicolor)
+    #expect(ink.largestSolidSquare > ink.height / 2)
   }
 }
 
