@@ -1,7 +1,18 @@
 import Foundation
+import os
 
 extension Math {
   final class DisplayProvider: Sendable {
+    /// The result of parsing an expression. An invalid one is kept too, so it's parsed and logged
+    /// once instead of on every layout pass.
+    private final class ParsedExpression {
+      let atomList: AtomList?
+
+      init(atomList: AtomList?) {
+        self.atomList = atomList
+      }
+    }
+
     private struct Cache {
       struct Key: Hashable {
         let latex: String
@@ -10,11 +21,13 @@ extension Math {
         let proposedWidth: CGFloat
       }
 
-      let atomList = NSCache<NSString, AtomList>()
+      let expression = NSCache<NSString, ParsedExpression>()
       let displayNode = NSCache<KeyBox<Key>, DisplayNode>()
     }
 
     static let shared = DisplayProvider()
+
+    private static let logger = Logger(subsystem: "SwiftUIMath", category: "Parser")
 
     /// How far the canvas width can differ from the measured width: one point at 1x.
     private static let pixelRoundingTolerance: CGFloat = 1
@@ -101,15 +114,20 @@ extension Math {
     }
 
     private func atomList(for latex: String, cache: inout Cache) -> AtomList? {
-      if let atomList = cache.atomList.object(forKey: latex as NSString) {
-        return atomList
+      if let expression = cache.expression.object(forKey: latex as NSString) {
+        return expression.atomList
       }
 
-      guard let atomList = Parser.build(fromString: latex) else {
-        return nil
+      var error: ParserError?
+      let atomList = Parser.build(fromString: latex, error: &error)
+
+      if let error {
+        Self.logger.error(
+          "Can't render \(latex): \(error.message) (\(String(describing: error.code), privacy: .public))"
+        )
       }
 
-      cache.atomList.setObject(atomList, forKey: latex as NSString)
+      cache.expression.setObject(ParsedExpression(atomList: atomList), forKey: latex as NSString)
       return atomList
     }
   }
