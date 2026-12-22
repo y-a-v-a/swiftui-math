@@ -145,18 +145,8 @@ func getBoldItalic(_ ch: Character) -> UTF32Char {
 func getDefaultStyle(_ ch: Character) -> UTF32Char {
   if ch.isLowerEnglish || ch.isUpperEnglish || ch.isLowerGreek || ch.isGreekSymbol {
     return getItalicized(ch)
-  } else if ch.isNumber || ch.isCapitalGreek {
-    // In the default style numbers and capital greek is roman
-    return ch.utf32
-  } else if ch == "." {
-    // . is treated as a number in our code, but it doesn't change fonts.
-    return ch.utf32
-  } else {
-    NSException(
-      name: NSExceptionName("IllegalCharacter"),
-      reason: "Unknown character \(ch) for default style."
-    ).raise()
   }
+  // In the default style everything else is roman: numbers, capital greek and the decimal point
   return ch.utf32
 }
 
@@ -361,8 +351,12 @@ extension Math {
     var currentLineStartIndex: Int = 0  // Index in displayAtoms where current line starts
     var minimumLineSpacing: CGFloat = 0  // Minimum spacing between lines (will be set based on fontSize)
 
-    // Performance optimization: skip line breaking checks if we know all remaining content fits
-    private var remainingContentFits = false
+    // The places where the current line can end
+    private var breakpoints = [Breakpoint]()
+
+    // The displays that wrap by themselves, by atom index. Going back to a breakpoint lays out the
+    // atoms after it again. Without this, that would double the work at every level of nesting.
+    private var wrappedDisplays = [Int: DisplayNode]()
 
     static func createLineForMathList(
       _ mathList: AtomList?, font: PlatformFont?, style: Style.Level
@@ -455,7 +449,11 @@ extension Math {
       var preprocessed = [Atom]()  //  arrayWithCapacity:ml.atoms.count)
       var prevNode: Atom! = nil
       preprocessed.reserveCapacity(ml!.atoms.count)
-      for atom in ml!.atoms {
+      for original in ml!.atoms {
+        // Work on a copy, as the same list can be typeset more than once: first to measure it, for
+        // example. Fusing the original atoms again would repeat their characters.
+        let atom = original.copy()
+
         if atom.type == .variable || atom.type == .number {
           // This is not a TeX type node. TeX does this during parsing the input.
           // switch to using the italic math font
@@ -500,355 +498,198 @@ extension Math {
       }
     }
 
-    func addInterElementSpace(_ prevNode: Atom?, currentType type: AtomType) {
-      var interElementSpace = CGFloat(0)
-      if prevNode != nil {
-        interElementSpace = getInterElementSpace(prevNode!.type, right: type)
+    func addInterElementSpace(_ previousType: AtomType?, currentType type: AtomType) {
+      if let previousType {
+        self.currentPosition.x += getInterElementSpace(previousType, right: type)
       } else if self.spaced {
         // For the first atom of a spaced list, treat it as if it is preceded by an open.
-        interElementSpace = getInterElementSpace(.open, right: type)
+        self.currentPosition.x += getInterElementSpace(.open, right: type)
       }
-      self.currentPosition.x += interElementSpace
     }
 
-    // MARK: - Interatom Line Breaking
-
-    // Calculate the width that would result from adding this atom to the current line
-    // Returns the approximate width including inter-element spacing
-    func calculateAtomWidth(_ atom: Atom, prevNode: Atom?) -> CGFloat {
-      // Skip atoms that don't participate in normal width calculation
-      // These are handled specially in the rendering code
-      if atom.type == .space || atom.type == .style {
-        return 0
-      }
-
-      // Calculate inter-element spacing (only for types that have defined spacing)
-      var interElementSpace: CGFloat = 0
-      if prevNode != nil && prevNode!.type != .space && prevNode!.type != .style {
-        interElementSpace = getInterElementSpace(prevNode!.type, right: atom.type)
-      } else if self.spaced && prevNode?.type != .space {
-        interElementSpace = getInterElementSpace(.open, right: atom.type)
-      }
-
-      // Calculate the width of the atom's nucleus
-      let atomString = NSAttributedString(
-        string: atom.nucleus,
-        attributes: [
-          kCTFontAttributeName as NSAttributedString.Key: styleFont.ctFont as Any
-        ])
-      let ctLine = CTLineCreateWithAttributedString(atomString as CFAttributedString)
-      let atomWidth = CGFloat(CTLineGetTypographicBounds(ctLine, nil, nil, nil))
-
-      return interElementSpace + atomWidth
+    private enum Edge {
+      case leading, trailing
     }
 
-    // Calculate the current line width
-    func getCurrentLineWidth() -> CGFloat {
+    // The type that decides the space on one side of an atom.
+    private static func spacingType(of atom: Atom, at edge: Edge) -> AtomType {
+      switch atom.type {
+      case .table:
+        // We will consider tables as inner
+        return .inner
+      case .textColor:
+        // This only changes the color, so the space depends on what's inside.
+        let atoms = ((atom as? TextColor)?.innerList?.atoms ?? []).filter {
+          $0.type != .space && $0.type != .style
+        }
+        let edgeAtom = edge == .leading ? atoms.first : atoms.last
+        return edgeAtom.map { spacingType(of: $0, at: edge) } ?? .ordinary
+      default:
+        return atom.type
+      }
+    }
+
+    // MARK: - Line Breaking
+
+    // A place where the current line can end, with the state to go back to for ending it there.
+    private struct Breakpoint {
+      let atomIndex: Int  // The atom that would start the next line
+      let penalty: CGFloat
+      let lineWidth: CGFloat
+
+      let displayCount: Int
+      let position: CGPoint
+      let line: NSAttributedString
+      let lineAtoms: [Atom]
+      let lineIndexRange: NSRange
+      let style: Style.Level
+    }
+
+    private var isCurrentLineEmpty: Bool {
+      currentLine.length == 0 && currentLineStartIndex == displayAtoms.count
+    }
+
+    // Whether the next thing to be laid out comes first after a line break
+    private var isAtLineBreak: Bool {
+      currentLineStartIndex > 0 && isCurrentLineEmpty
+    }
+
+    // The width of the text that isn't in a display yet. Space at the end doesn't count, as it goes
+    // away when the line breaks there.
+    private func currentTextWidth() -> CGFloat {
       if currentLine.length == 0 {
         return 0
       }
-      let attrString = currentLine.mutableCopy() as! NSMutableAttributedString
-      attrString.addAttribute(
+      let line = CTLineCreateWithAttributedString(currentLineWithFont())
+      return CGFloat(
+        CTLineGetTypographicBounds(line, nil, nil, nil) - CTLineGetTrailingWhitespaceWidth(line))
+    }
+
+    private func currentLineWithFont() -> NSAttributedString {
+      let attributedString = NSMutableAttributedString(attributedString: currentLine)
+      attributedString.addAttribute(
         kCTFontAttributeName as NSAttributedString.Key, value: styleFont.ctFont as Any,
-        range: NSMakeRange(0, attrString.length))
-      let ctLine = CTLineCreateWithAttributedString(attrString)
-      return CGFloat(CTLineGetTypographicBounds(ctLine, nil, nil, nil))
+        range: NSMakeRange(0, attributedString.length))
+      return attributedString
     }
 
-    // Check if we should break to a new line before adding this atom
-    // Uses look-ahead to find better break points aesthetically
-    // Returns true if a line break was performed
-    @discardableResult
-    func checkAndPerformInteratomLineBreak(_ atom: Atom, prevNode: Atom?, nextAtoms: [Atom] = [])
-      -> Bool
+    // The width of what's on the line. The space after it, such as after a script, doesn't count.
+    private func currentLineWidth() -> CGFloat {
+      let textEdge = currentLine.length > 0 ? currentPosition.x + currentTextWidth() : 0
+      return displayAtoms[currentLineStartIndex...].reduce(textEdge) {
+        max($0, $1.position.x + $1.width)
+      }
+    }
+
+    // How bad it is to end a line between two atoms.
+    private static func breakPenalty(after previousType: AtomType, before type: AtomType) -> CGFloat
     {
-      // Only perform interatom breaking when maxWidth is set
-      guard maxWidth > 0 else { return false }
-
-      // Don't break if current line is empty
-      guard currentLine.length > 0 else { return false }
-
-      // Performance optimization: if we've determined remaining content fits, skip breaking checks
-      if remainingContentFits {
-        return false
+      switch (previousType, type) {
+      case (.open, _), (.largeOperator, _), (_, .close), (_, .punctuation):
+        // Would leave a bracket, an operator or a comma on the wrong line
+        return 100
+      case (.binaryOperator, _), (.relation, _), (.punctuation, _):
+        return 0
+      case (_, .binaryOperator), (_, .relation):
+        // Like TeX, prefer to have the operator at the end of the line
+        return 30
+      default:
+        // Between the factors of a product, for example
+        return 50
       }
-
-      // CRITICAL: Don't break in the middle of words
-      // When "équivaut" is decomposed as "é" (accent) + "quivaut" (ordinary),
-      // we must not break between them even if the line exceeds maxWidth.
-      // Check if currentLine ends with a letter and next atom starts with a letter
-      // This prevents breaking mid-word (like "é|quivaut")
-      if atom.type == .ordinary && !atom.nucleus.isEmpty {
-        let lineText = currentLine.string
-        if !lineText.isEmpty {
-          let lastChar = lineText.last!
-          let firstChar = atom.nucleus.first!
-
-          // If line ends with a letter (no trailing space/punctuation) and next atom
-          // starts with a letter, they're part of the same word - don't break!
-          // Example: "...é" + "quivaut" should not break
-          // But "...km " + "équivaut" can break (has space)
-          // IMPORTANT: Only apply this to multi-character atoms (text words), not single
-          // letters (math variables). In math "4ac" splits as "4","a","c" - these are
-          // separate and CAN be broken between.
-          if lastChar.isLetter && firstChar.isLetter && atom.nucleus.count > 1 {
-            // Don't break - this would split a word
-            return false
-          }
-        }
-      }
-
-      // Calculate what the width would be if we add this atom
-      // IMPORTANT: Use currentPosition.x instead of getCurrentLineWidth()
-      // because currentLine only measures the current text segment, but after
-      // superscripts/subscripts, the line may be split into multiple segments.
-      // currentPosition.x tracks the actual visual horizontal position.
-      let currentLineWidth = getCurrentLineWidth()
-      let visualLineWidth = currentPosition.x + currentLineWidth
-      let atomWidth = calculateAtomWidth(atom, prevNode: prevNode)
-      let projectedWidth = visualLineWidth + atomWidth
-
-      // If we're well within the limit, no need to break
-      if projectedWidth <= maxWidth {
-        // Performance optimization: if we have plenty of space left and limited atoms remaining,
-        // we can skip all future line breaking checks for this line
-        if !remainingContentFits && !nextAtoms.isEmpty {
-          // Conservative estimate: if we're using less than 60% of available width
-          // and have only a few atoms left, assume remaining content will fit
-          let usageRatio = projectedWidth / maxWidth
-          if usageRatio < 0.6 && nextAtoms.count <= 5 {
-            remainingContentFits = true
-          } else if usageRatio < 0.75 {
-            // For moderate usage, estimate remaining content width
-            let estimatedRemainingWidth = estimateRemainingAtomsWidth(nextAtoms)
-            if projectedWidth + estimatedRemainingWidth <= maxWidth {
-              remainingContentFits = true
-            }
-          }
-        }
-        return false
-      }
-
-      // We've exceeded the width. Now use break quality scoring to find the best break point.
-
-      // If we're far over the limit (>20% excess), break immediately regardless of quality
-      if projectedWidth > maxWidth * 1.2 {
-        performInteratomLineBreak()
-        return true
-      }
-
-      // We're slightly over the limit. Look ahead to see if there's a better break point coming soon.
-      let currentPenalty = calculateBreakPenalty(afterAtom: prevNode, beforeAtom: atom)
-
-      // Look ahead up to 3 atoms to find better break points
-      var bestBreakOffset = 0  // 0 = break now (before current atom)
-      var bestPenalty = currentPenalty
-
-      var cumulativeWidth = projectedWidth
-      var lookAheadPrev = atom
-
-      for (offset, nextAtom) in nextAtoms.prefix(3).enumerated() {
-        // Calculate width if we continue to this atom
-        let nextAtomWidth = calculateAtomWidth(nextAtom, prevNode: lookAheadPrev)
-        cumulativeWidth += nextAtomWidth
-
-        // If we'd be way over the limit, stop looking ahead
-        if cumulativeWidth > maxWidth * 1.3 {
-          break
-        }
-
-        // Calculate penalty for breaking before this next atom
-        let penalty = calculateBreakPenalty(afterAtom: lookAheadPrev, beforeAtom: nextAtom)
-
-        // If this is a better break point (lower penalty), remember it
-        if penalty < bestPenalty {
-          bestPenalty = penalty
-          bestBreakOffset = offset + 1  // +1 because we want to break before nextAtom
-        }
-
-        // If we found a perfect break point (penalty = 0), use it
-        if penalty == 0 {
-          break
-        }
-
-        lookAheadPrev = nextAtom
-      }
-
-      // If best break point is not at current position, defer the break
-      if bestBreakOffset > 0 {
-        // Don't break yet - continue adding atoms to find the better break point
-        return false
-      }
-
-      // Break at current position (best option available)
-      performInteratomLineBreak()
-      return true
     }
 
-    // Estimate the approximate width of remaining atoms
-    // Returns a conservative (upper bound) estimate
-    private func estimateRemainingAtomsWidth(_ atoms: [Atom]) -> CGFloat {
-      // Use a simple heuristic: average character width * character count
-      let avgCharWidth = styleFont.metrics.mathUnit
-      var totalChars = 0
+    private func addBreakpoint(before atom: Atom, at index: Int, after previousType: AtomType?) {
+      guard maxWidth > 0, let previousType, !isCurrentLineEmpty else { return }
 
-      for atom in atoms {
-        // Count nucleus characters
-        totalChars += atom.nucleus.count
-
-        // Add extra for subscripts/superscripts (rough estimate)
-        if atom.`subscript` != nil {
-          totalChars += 3
-        }
-        if atom.superscript != nil {
-          totalChars += 3
-        }
+      var penalty = Self.breakPenalty(
+        after: previousType, before: Self.spacingType(of: atom, at: .leading))
+      if currentLine.string.last?.isBreakingSpace == true
+        || atom.nucleus.first?.isBreakingSpace == true
+      {
+        penalty = 0
       }
 
-      // Return conservative estimate (multiply by 1.5 for safety margin)
-      return CGFloat(totalChars) * avgCharWidth * 1.5
+      breakpoints.append(
+        Breakpoint(
+          atomIndex: index,
+          penalty: penalty,
+          lineWidth: currentLineWidth(),
+          displayCount: displayAtoms.count,
+          position: currentPosition,
+          line: NSAttributedString(attributedString: currentLine),
+          lineAtoms: currentAtoms,
+          lineIndexRange: currentLineIndexRange,
+          style: style))
     }
 
-    // Perform the actual line break operation
-    private func performInteratomLineBreak() {
-      // Reset optimization flag - after breaking, we need to check again
-      remainingContentFits = false
+    // The breakpoint that makes for the best line: at a natural place, without leaving much of the
+    // line empty.
+    private func bestBreakpoint() -> Breakpoint? {
+      func cost(_ breakpoint: Breakpoint) -> CGFloat {
+        breakpoint.penalty + 50 * (1 - breakpoint.lineWidth / maxWidth)
+      }
+      return breakpoints.reduce(nil) { best, breakpoint in
+        guard let best, cost(best) < cost(breakpoint) else { return breakpoint }
+        return best
+      }
+    }
 
-      // Flush the current line. It can be empty when scripts were the last thing added to it.
+    private func breakLine(at breakpoint: Breakpoint) {
+      displayAtoms.removeSubrange(breakpoint.displayCount...)
+      currentPosition = breakpoint.position
+      currentLine = NSMutableAttributedString(attributedString: breakpoint.line)
+      currentAtoms = breakpoint.lineAtoms
+      currentLineIndexRange = breakpoint.lineIndexRange
+      style = breakpoint.style
+      startNewLine()
+    }
+
+    private func startNewLine() {
+      // The space at a line break goes away
+      let text = currentLine.string
+      let spaces = text.reversed().prefix(while: \.isBreakingSpace)
+      let spaceLength = String(spaces).utf16.count
+      currentLine.deleteCharacters(
+        in: NSMakeRange(currentLine.length - spaceLength, spaceLength))
+
       if currentLine.length > 0 {
         self.addDisplayLine()
       }
-
-      // Calculate dynamic line height based on actual content
-      let lineHeight = calculateCurrentLineHeight()
+      separateCurrentLine()
 
       // Move down for new line using dynamic height
-      currentPosition.y -= lineHeight
-      currentPosition.x = 0
-
-      // Update line start index for next line
+      currentPosition = CGPoint(x: 0, y: currentPosition.y - calculateCurrentLineHeight())
       currentLineStartIndex = displayAtoms.count
 
-      // Reset for new line
       currentLine = NSMutableAttributedString()
       currentAtoms = []
       currentLineIndexRange = NSMakeRange(NSNotFound, NSNotFound)
+      breakpoints = []
     }
 
-    // Check if we should break before adding a complex display (fraction, radical, etc.)
-    // Returns true if breaking is needed
-    func shouldBreakBeforeDisplay(
-      _ display: DisplayNode, prevNode: Atom?, displayType: AtomType = .ordinary
-    ) -> Bool {
-      // No breaking if no width constraint
-      guard maxWidth > 0 else { return false }
+    // Moves a finished line down if it's too close to the lines above it. The position it got when it
+    // started only depends on the line before it, as its own height wasn't known by then.
+    private func separateCurrentLine() {
+      guard currentLineStartIndex > 0, currentLineStartIndex < displayAtoms.count else { return }
 
-      // No breaking if line is empty
-      guard currentLine.length > 0 else { return false }
+      let bottom = displayAtoms[..<currentLineStartIndex]
+        .reduce(CGFloat.greatestFiniteMagnitude) { min($0, $1.position.y - $1.descent) }
+      let top = displayAtoms[currentLineStartIndex...]
+        .reduce(-CGFloat.greatestFiniteMagnitude) { max($0, $1.position.y + $1.ascent) }
+      let overlap = top - (bottom - kLineSkipMultiplier * font.font.size)
 
-      // Calculate spacing between current content and new display
-      var interElementSpace: CGFloat = 0
-      if prevNode != nil {
-        interElementSpace = getInterElementSpace(prevNode!.type, right: displayType)
-      }
-
-      // Calculate projected width
-      let currentWidth = getCurrentLineWidth()
-      let projectedWidth = currentWidth + interElementSpace + display.width
-
-      // Break only if it would exceed max width
-      return projectedWidth > maxWidth
-    }
-
-    // Adjust the current position to avoid overlap between the new display and previous line's displays
-    // This is called when adding displays to a line below the first line
-    //
-    // Coordinate formulas (from test expectations):
-    // - Bottom of display = position.y + descent
-    // - Top of display = position.y - ascent
-    // - No overlap when: prevBottom <= currTop + spacing
-    // - Which means: prevBottom <= (currPosition - currAscent) + spacing
-    // - Rearranging: currPosition >= prevBottom + currAscent - spacing
-    //
-    // Recursively adjust positions of a display and all its nested sub-displays
-    // Note: For DisplayRadical and DisplayFraction, their position setters automatically
-    // update child positions (radicand/degree, numerator/denominator), so we don't need
-    // to manually adjust those. We only need to adjust subdisplays within DisplayList.
-    private func adjustDisplayPosition(_ display: DisplayNode, by delta: CGFloat) {
-      display.position.y += delta
-
-      // If it's a DisplayList, adjust all its subdisplays too
-      if let mathListDisplay = display as? DisplayList {
-        for subDisplay in mathListDisplay.children {
-          adjustDisplayPosition(subDisplay, by: delta)
+      if overlap > 0 {
+        // The other displays position their parts themselves, and the children of a list are relative
+        // to it, so moving the displays of the line is all it takes.
+        for display in displayAtoms[currentLineStartIndex...] {
+          display.position.y -= overlap
         }
-      }
-
-      // Note: No special handling needed for DisplayRadical or DisplayFraction
-      // Their position setters handle updating child positions automatically
-    }
-
-    // Adjust position to avoid overlap with previous line
-    // In CoreText's Y-up coordinate system:
-    // - Positive Y = upward, Negative Y = downward
-    // - Top of display = position + ascent (higher Y)
-    // - Bottom of display = position - descent (lower Y)
-    // - No overlap when: prevBottom >= currTop (with spacing)
-    private func adjustPositionToAvoidOverlap(_ display: DisplayNode) {
-      // Find all displays on previous lines and calculate their minimum bottom edge
-      // In Y-up: Bottom = position - descent (lower Y value)
-      var minBottomEdge: CGFloat = CGFloat.greatestFiniteMagnitude
-
-      for i in 0..<currentLineStartIndex {
-        let prevDisplay = displayAtoms[i]
-        let bottomEdge = prevDisplay.position.y - prevDisplay.descent
-        minBottomEdge = min(minBottomEdge, bottomEdge)
-      }
-
-      // Calculate where current top would be
-      // In Y-up: Top = position + ascent (higher Y value)
-      let currentTop = currentPosition.y + display.ascent
-
-      // Check for overlap: prevBottom should be <= currTop (with spacing)
-      // We need prevBottom - spacing >= currTop for no overlap
-      let tolerance: CGFloat = 0.5
-      let maxAllowedTop = minBottomEdge - tolerance
-
-      if currentTop > maxAllowedTop {
-        // Current top is too high, adjust position downward (more negative)
-        // We need: position + ascent = maxAllowedTop
-        // So: position = maxAllowedTop - ascent
-        let requiredPosition = maxAllowedTop - display.ascent
-        let delta = requiredPosition - currentPosition.y
-
-        currentPosition.y = requiredPosition
-
-        // Update all displays on this line, including nested subdisplays
-        for i in currentLineStartIndex..<displayAtoms.count {
-          adjustDisplayPosition(displayAtoms[i], by: delta)
-        }
+        currentPosition.y -= overlap
       }
     }
 
-    // Perform line break for complex displays
-    func performLineBreak() {
-      if currentLine.length > 0 {
-        self.addDisplayLine()
-      }
-
-      // Calculate dynamic line height based on actual content
-      let lineHeight = calculateCurrentLineHeight()
-
-      // Move down for new line using dynamic height
-      currentPosition.y -= lineHeight
-      currentPosition.x = 0
-
-      // Update line start index for next line
-      currentLineStartIndex = displayAtoms.count
-    }
-
-    // Calculate the height of the current line based on actual display heights
-    // Returns the total height (max ascent + max descent) plus minimum spacing
+    // The distance from the baseline of the current line to the next one
     func calculateCurrentLineHeight() -> CGFloat {
       // If no displays added for current line, use default spacing
       guard currentLineStartIndex < displayAtoms.count else {
@@ -865,8 +706,10 @@ extension Math {
         maxDescent = max(maxDescent, display.descent)
       }
 
-      // Total line height = max ascent + max descent + minimum spacing
-      let lineHeight = maxAscent + maxDescent + minimumLineSpacing
+      // The part of a tall line above its baseline has no bearing on the next line, so leave room for
+      // a line of text only. A taller next line moves down once its height is known.
+      let ascent = min(maxAscent, styleFont.font.size)
+      let lineHeight = ascent + maxDescent + minimumLineSpacing
 
       // Ensure we have at least the baseline fontSize spacing for readability
       return max(lineHeight, styleFont.font.size * 1.2)
@@ -893,719 +736,340 @@ extension Math {
       }
 
       switch (superscriptWidth, subscriptWidth) {
-      case let (superscriptWidth?, subscriptWidth?):
+      case (let superscriptWidth?, let subscriptWidth?):
         return max(superscriptWidth + delta, subscriptWidth)
-      case let (superscriptWidth?, nil):
+      case (let superscriptWidth?, nil):
         return max(delta, 0) + superscriptWidth
-      case let (nil, subscriptWidth?):
+      case (nil, let subscriptWidth?):
         return subscriptWidth
       case (nil, nil):
         return 0
       }
     }
 
-    // Calculate break penalty score for breaking after a given atom type
-    // Lower scores indicate better break points (0 = best, higher = worse)
-    func calculateBreakPenalty(afterAtom: Atom?, beforeAtom: Atom?) -> Int {
-      // No atom context - neutral penalty
-      guard let after = afterAtom else { return 50 }
-
-      let afterType = after.type
-      let beforeType = beforeAtom?.type
-
-      // Best break points (penalty = 0): After binary operators, relations, punctuation
-      if afterType == .binaryOperator {
-        return 0  // Great: break after +, -, ×, ÷
-      }
-      if afterType == .relation {
-        return 0  // Great: break after =, <, >, ≤, ≥
-      }
-      if afterType == .punctuation {
-        return 0  // Great: break after commas, semicolons
-      }
-
-      // Good break points (penalty = 10): After ordinary atoms (variables, numbers)
-      if afterType == .ordinary {
-        return 10  // Good: break after variables like a, b, c
-      }
-
-      // Bad break points (penalty = 100): After open brackets or before close brackets
-      if afterType == .open {
-        return 100  // Bad: don't break immediately after (
-      }
-      if beforeType == .close {
-        return 100  // Bad: don't break immediately before )
-      }
-
-      // Worse break points (penalty = 150): Would break operator-operand pairing
-      if afterType == .unaryOperator || afterType == .largeOperator {
-        return 150  // Worse: don't break after operators like ∑, ∫
-      }
-
-      // Neutral default
-      return 50
-    }
-
     func createDisplayAtoms(_ preprocessed: [Atom]) {
       // items should contain all the nodes that need to be layed out.
       // convert to a list of DisplayAtoms
-      var prevNode: Atom? = nil
-      var lastType: AtomType!
-      for (index, atom) in preprocessed.enumerated() {
-        // Get next atoms for look-ahead (up to 3 atoms ahead)
-        let nextAtoms = Array(
-          preprocessed.suffix(from: min(index + 1, preprocessed.count)).prefix(3))
-        switch atom.type {
-        case .number, .variable, .unaryOperator:
-          // These should never appear as they should have been removed by preprocessing
-          assertionFailure(
-            "These types should never show here as they are removed by preprocessing.")
+      var previousType: AtomType?  // nil at the start of a line
+      var index = 0
 
-        case .boundary:
-          assertionFailure("A boundary atom should never be inside a mathlist.")
+      while index < preprocessed.count {
+        let atom = preprocessed[index]
+        let isGlue = atom.type == .space || atom.type == .style
 
-        case .space:
-          // stash the existing layout
-          if currentLine.length > 0 {
-            self.addDisplayLine()
-          }
-          let space = atom as! Space
-          // add the desired space
-          currentPosition.x += space.amount * styleFont.metrics.mathUnit
-          // Since this is extra space, the desired interelement space between the prevAtom
-          // and the next node is still preserved. To avoid resetting the prevAtom and lastType
-          // we skip to the next node.
+        if !isGlue {
+          addBreakpoint(before: atom, at: index, after: previousType)
+        }
+
+        layOut(atom, at: index, after: previousType)
+
+        // If the atom doesn't fit, end the line at an earlier atom and go on from there. An atom
+        // that's too wide for a line of its own sticks out.
+        if maxWidth > 0, !isGlue, !breakpoints.isEmpty, currentLineWidth() > maxWidth,
+          let breakpoint = bestBreakpoint()
+        {
+          breakLine(at: breakpoint)
+          previousType = nil
+          index = breakpoint.atomIndex
           continue
+        }
+
+        // Since space atoms are extra space, the desired interelement space between the atoms around
+        // them is still preserved. The same goes for style changes.
+        if !isGlue {
+          previousType = Self.spacingType(of: atom, at: .trailing)
+        }
+        index += 1
+      }
 
-        case .style:
-          // stash the existing layout
-          if currentLine.length > 0 {
-            self.addDisplayLine()
-          }
-          let style = atom as! Style
-          self.style = style.level
-          // We need to preserve the prevNode for any interelement space changes.
-          // so we skip to the next node.
-          continue
-
-        case .color:
-          // Create the colored display first (pass maxWidth for inner breaking)
-          let colorAtom = atom as! Color
-          let display = Typesetter.createLineForMathList(
-            colorAtom.innerList, font: font, style: style, maxWidth: maxWidth)
-          display!.localTextColor = CGColor.fromHexString(colorAtom.colorString)
-
-          // Check if we need to break before adding this colored content
-          let shouldBreak = shouldBreakBeforeDisplay(
-            display!, prevNode: prevNode, displayType: .ordinary)
-
-          // Flush current line to convert accumulated text to displays
-          if currentLine.length > 0 {
-            self.addDisplayLine()
-          }
-
-          // Perform line break if needed
-          if shouldBreak {
-            performLineBreak()
-          } else {
-            self.addInterElementSpace(prevNode, currentType: .ordinary)
-          }
-
-          display!.position = currentPosition
-          currentPosition.x += display!.width
-          displayAtoms.append(display!)
-
-        case .textColor:
-          // Create the text colored display first (pass maxWidth for inner breaking)
-          let colorAtom = atom as! TextColor
-          let display = Typesetter.createLineForMathList(
-            colorAtom.innerList, font: font, style: style, maxWidth: maxWidth)
-          display!.localTextColor = CGColor.fromHexString(colorAtom.colorString)
-
-          // Check if we need to break before adding this colored content
-          let shouldBreak = shouldBreakBeforeDisplay(
-            display!, prevNode: prevNode, displayType: .ordinary)
-
-          // Flush current line to convert accumulated text to displays
-          if currentLine.length > 0 {
-            self.addDisplayLine()
-          }
-
-          // Perform line break if needed
-          if shouldBreak {
-            performLineBreak()
-          } else if prevNode != nil && display!.children.count > 0 {
-            // Handle inter-element spacing if not breaking
-            if let subDisplay = display!.children.first,
-              let ctLineDisplay = subDisplay as? DisplayTextRun,
-              !ctLineDisplay.atoms.isEmpty
-            {
-              let subDisplayAtom = ctLineDisplay.atoms[0]
-              let interElementSpace = self.getInterElementSpace(
-                prevNode!.type, right: subDisplayAtom.type)
-              // Since we already flushed currentLine, it's empty now, so use x positioning
-              currentPosition.x += interElementSpace
-            }
-          }
-
-          display!.position = currentPosition
-          currentPosition.x += display!.width
-          displayAtoms.append(display!)
-
-        case .colorBox:
-          // Create the colorbox display first (pass maxWidth for inner breaking)
-          let colorboxAtom = atom as! ColorBox
-          let display = Typesetter.createLineForMathList(
-            colorboxAtom.innerList, font: font, style: style, maxWidth: maxWidth)
-
-          display!.localBackgroundColor = CGColor.fromHexString(colorboxAtom.colorString)
-
-          // Check if we need to break before adding this colorbox
-          let shouldBreak = shouldBreakBeforeDisplay(
-            display!, prevNode: prevNode, displayType: .ordinary)
-
-          // Flush current line to convert accumulated text to displays
-          if currentLine.length > 0 {
-            self.addDisplayLine()
-          }
-
-          // Perform line break if needed
-          if shouldBreak {
-            performLineBreak()
-          } else {
-            self.addInterElementSpace(prevNode, currentType: .ordinary)
-          }
-
-          display!.position = currentPosition
-          currentPosition.x += display!.width
-          displayAtoms.append(display!)
-
-        case .radical:
-          // Create the radical display first
-          let rad = atom as! Radical
-          let displayRad = self.makeRadical(rad.radicand, range: rad.indexRange)
-          if rad.degree != nil {
-            // add the degree to the radical
-            let degree = Typesetter.createLineForMathList(
-              rad.degree, font: font, style: .scriptOfScript)
-            displayRad!.setDegree(degree, fontMetrics: styleFont.metrics)
-          }
-
-          // Check if we need to break before adding this radical
-          // Radicals are considered as Ord in rule 16.
-          let shouldBreak = shouldBreakBeforeDisplay(
-            displayRad!, prevNode: prevNode, displayType: .ordinary)
-
-          // Flush current line to convert accumulated text to displays
-          if currentLine.length > 0 {
-            self.addDisplayLine()
-          }
-
-          // Perform line break if needed
-          if shouldBreak {
-            performLineBreak()
-          } else {
-            self.addInterElementSpace(prevNode, currentType: .ordinary)
-          }
-
-          // Position and add the radical display
-          displayRad!.position = currentPosition
-          displayAtoms.append(displayRad!)
-
-          // Check for overlap if we're not on the first line
-          if currentLineStartIndex > 0 {
-            adjustPositionToAvoidOverlap(displayRad!)
-          }
-
-          currentPosition.x += displayRad!.width
-
-          // add super scripts || subscripts
-          if atom.`subscript` != nil || atom.superscript != nil {
-            self.makeScripts(
-              atom, display: displayRad, index: UInt(rad.indexRange.location), delta: 0)
-          }
-        // change type to ordinary
-        //atom.type = .ordinary;
-
-        case .fraction:
-          // Create the fraction display first
-          let frac = atom as! Fraction?
-          let display = self.makeFraction(frac)
-
-          // Check if we need to break before adding this fraction
-          let shouldBreak = shouldBreakBeforeDisplay(
-            display!, prevNode: prevNode, displayType: atom.type)
-
-          // Flush current line to convert accumulated text to displays
-          if currentLine.length > 0 {
-            self.addDisplayLine()
-          }
-
-          // Perform line break if needed
-          if shouldBreak {
-            performLineBreak()
-          } else {
-            self.addInterElementSpace(prevNode, currentType: atom.type)
-          }
-
-          // Position and add the fraction display
-          display!.position = currentPosition
-          displayAtoms.append(display!)
-
-          // Check for overlap if we're not on the first line
-          if currentLineStartIndex > 0 {
-            adjustPositionToAvoidOverlap(display!)
-          }
-
-          currentPosition.x += display!.width
-
-          // add super scripts || subscripts
-          if atom.`subscript` != nil || atom.superscript != nil {
-            self.makeScripts(
-              atom, display: display, index: UInt(frac!.indexRange.location), delta: 0)
-          }
-
-        case .largeOperator:
-          // Flush current line to convert accumulated text to displays
-          if currentLine.length > 0 {
-            self.addDisplayLine()
-          }
-
-          // Add inter-element spacing before operator
-          self.addInterElementSpace(prevNode, currentType: atom.type)
-
-          // Create and position the large operator display
-          // makeLargeOp sets position, advances currentPosition.x, and adds scripts
-          let op = atom as! LargeOperator?
-          let display = self.makeLargeOp(op)
-          displayAtoms.append(display!)
-
-        case .inner:
-          // Create the inner display first
-          let inner = atom as! Inner?
-          var display: DisplayNode? = nil
-          if inner!.leftBoundary != nil || inner!.rightBoundary != nil {
-            // Pass maxWidth to delimited content so it can also break
-            display = self.makeLeftRight(inner, maxWidth: maxWidth)
-          } else {
-            // Pass maxWidth to inner content so it can also break
-            display = Typesetter.createLineForMathList(
-              inner!.innerList, font: font, style: style, cramped: cramped, maxWidth: maxWidth)
-          }
-
-          // Check if we need to break before adding this inner content
-          let shouldBreak = shouldBreakBeforeDisplay(
-            display!, prevNode: prevNode, displayType: .inner)
-
-          // Flush current line to convert accumulated text to displays
-          if currentLine.length > 0 {
-            self.addDisplayLine()
-          }
-
-          // Perform line break if needed
-          if shouldBreak {
-            performLineBreak()
-          } else {
-            self.addInterElementSpace(prevNode, currentType: atom.type)
-          }
-
-          // Position and add the inner display
-          display!.position = currentPosition
-          currentPosition.x += display!.width
-          displayAtoms.append(display!)
-
-          // add super scripts || subscripts
-          if atom.`subscript` != nil || atom.superscript != nil {
-            self.makeScripts(
-              atom, display: display, index: UInt(atom.indexRange.location), delta: 0)
-          }
-
-        case .underline:
-          // stash the existing layout
-          if currentLine.length > 0 {
-            self.addDisplayLine()
-          }
-          // Underline is considered as Ord in rule 16.
-          self.addInterElementSpace(prevNode, currentType: .ordinary)
-          atom.type = .ordinary
-
-          let under = atom as! Underline?
-          let display = self.makeUnderline(under)
-          displayAtoms.append(display!)
-          currentPosition.x += display!.width
-          // add super scripts || subscripts
-          if atom.`subscript` != nil || atom.superscript != nil {
-            self.makeScripts(
-              atom, display: display, index: UInt(atom.indexRange.location), delta: 0)
-          }
-
-        case .overline:
-          // stash the existing layout
-          if currentLine.length > 0 {
-            self.addDisplayLine()
-          }
-          // Overline is considered as Ord in rule 16.
-          self.addInterElementSpace(prevNode, currentType: .ordinary)
-          atom.type = .ordinary
-
-          let over = atom as! Overline?
-          let display = self.makeOverline(over)
-          displayAtoms.append(display!)
-          currentPosition.x += display!.width
-          // add super scripts || subscripts
-          if atom.`subscript` != nil || atom.superscript != nil {
-            self.makeScripts(
-              atom, display: display, index: UInt(atom.indexRange.location), delta: 0)
-          }
-
-        case .accent:
-          if maxWidth > 0 {
-            // When line wrapping is enabled, render the accent properly but inline
-            // to avoid premature line flushing
-
-            let accent = atom as! Accent
-
-            // Get the base character from innerList
-            var baseChar = ""
-            if let innerList = accent.innerList, !innerList.atoms.isEmpty {
-              // Convert innerList to string
-              baseChar = Math.Parser.atomListToString(innerList)
-            }
-
-            // Combine base character with accent to create proper composed character
-            let accentChar = atom.nucleus
-            let composedString = baseChar + accentChar
-
-            // Normalize to composed form (NFC) to get proper accented character
-            let normalizedString = composedString.precomposedStringWithCanonicalMapping
-
-            // Add inter-element spacing
-            if prevNode != nil {
-              let interElementSpace = self.getInterElementSpace(prevNode!.type, right: .ordinary)
-              if currentLine.length > 0 {
-                if interElementSpace > 0 {
-                  currentLine.addAttribute(
-                    kCTKernAttributeName as NSAttributedString.Key,
-                    value: NSNumber(floatLiteral: interElementSpace),
-                    range: currentLine.mutableString.rangeOfComposedCharacterSequence(
-                      at: currentLine.length - 1))
-                }
-              } else {
-                currentPosition.x += interElementSpace
-              }
-            }
-
-            // Add the properly composed accented character
-            let current = NSAttributedString(string: normalizedString)
-            currentLine.append(current)
-
-            // Don't check for line breaks here - accented characters are part of words
-            // and breaking after each one would split words like "équivaut" into "é" + "quivaut"
-            // Line breaking is handled in the regular .ordinary case below
-
-            // Add to atom list
-            if currentLineIndexRange.location == NSNotFound {
-              currentLineIndexRange = atom.indexRange
-            } else {
-              currentLineIndexRange.length += atom.indexRange.length
-            }
-            currentAtoms.append(atom)
-
-            // Treat accent as ordinary for spacing purposes
-            atom.type = .ordinary
-          } else {
-            // Original behavior when no width constraint
-            // Check if we need to break the line due to width constraints
-            self.checkAndBreakLine()
-            // stash the existing layout
-            if currentLine.length > 0 {
-              self.addDisplayLine()
-            }
-            // Accent is considered as Ord in rule 16.
-            self.addInterElementSpace(prevNode, currentType: .ordinary)
-            atom.type = .ordinary
-
-            let accent = atom as! Accent?
-            let display = self.makeAccent(accent)
-            displayAtoms.append(display!)
-            currentPosition.x += display!.width
-
-            // add super scripts || subscripts
-            if atom.`subscript` != nil || atom.superscript != nil {
-              self.makeScripts(
-                atom, display: display, index: UInt(atom.indexRange.location), delta: 0)
-            }
-          }
-
-        case .table:
-          // Create the table display first
-          let table = atom as! Table?
-          let display = self.makeTable(table)
-
-          // Check if we need to break before adding this table
-          // We will consider tables as inner
-          let shouldBreak = shouldBreakBeforeDisplay(
-            display!, prevNode: prevNode, displayType: .inner)
-
-          // Flush current line to convert accumulated text to displays
-          if currentLine.length > 0 {
-            self.addDisplayLine()
-          }
-
-          // Perform line break if needed
-          if shouldBreak {
-            performLineBreak()
-          } else {
-            self.addInterElementSpace(prevNode, currentType: .inner)
-          }
-          atom.type = .inner
-
-          display!.position = currentPosition
-          displayAtoms.append(display!)
-          currentPosition.x += display!.width
-        // A table doesn't have subscripts or superscripts
-
-        case .ordinary, .binaryOperator, .relation, .open, .close, .placeholder, .punctuation:
-          // the rendering for all the rest is pretty similar
-          // All we need is render the character and set the interelement space.
-
-          // INTERATOM LINE BREAKING: Check if we need to break before adding this atom
-          // Pass nextAtoms for look-ahead to find better break points
-          checkAndPerformInteratomLineBreak(atom, prevNode: prevNode, nextAtoms: nextAtoms)
-
-          // A scripted atom breaks as a unit, before its nucleus joins the line: a break after
-          // that point would leave the scripts on the next line, away from their nucleus.
-          if maxWidth > 0 && (atom.`subscript` != nil || atom.superscript != nil) {
-            let lineWidth = currentPosition.x + getCurrentLineWidth()
-            let atomWidth = calculateAtomWidth(atom, prevNode: prevNode) + scriptsWidth(of: atom)
-            if lineWidth > 0 && lineWidth + atomWidth > maxWidth {
-              performInteratomLineBreak()
-            }
-          }
-
-          if prevNode != nil {
-            let interElementSpace = self.getInterElementSpace(prevNode!.type, right: atom.type)
-            if currentLine.length > 0 {
-              if interElementSpace > 0 {
-                // add a kerning of that space to the previous character
-                currentLine.addAttribute(
-                  kCTKernAttributeName as NSAttributedString.Key,
-                  value: NSNumber(floatLiteral: interElementSpace),
-                  range: currentLine.mutableString.rangeOfComposedCharacterSequence(
-                    at: currentLine.length - 1))
-              }
-            } else {
-              // increase the space
-              currentPosition.x += interElementSpace
-            }
-          }
-          var current: NSAttributedString? = nil
-          if atom.type == .placeholder {
-            let color = Typesetter.placeholderColor
-            current = NSAttributedString(
-              string: atom.nucleus,
-              attributes: [kCTForegroundColorAttributeName as NSAttributedString.Key: color]
-            )
-          } else {
-            current = NSAttributedString(string: atom.nucleus)
-          }
-
-          currentLine.append(current!)
-
-          // Universal line breaking: only for simple atoms (no scripts)
-          // This works for text, mixed text+math, and simple equations
-          let isSimpleAtom = (atom.`subscript` == nil && atom.superscript == nil)
-
-          if isSimpleAtom && maxWidth > 0 {
-            // Measure the current line width
-            let attrString = currentLine.mutableCopy() as! NSMutableAttributedString
-            attrString.addAttribute(
-              kCTFontAttributeName as NSAttributedString.Key, value: styleFont.ctFont as Any,
-              range: NSMakeRange(0, attrString.length))
-            let ctLine = CTLineCreateWithAttributedString(attrString)
-            let segmentWidth = CGFloat(CTLineGetTypographicBounds(ctLine, nil, nil, nil))
-
-            // IMPORTANT: Account for currentPosition.x to get the true visual line width
-            // After superscripts/subscripts, currentPosition.x > 0 because previous segments
-            // have been rendered and flushed
-            let visualLineWidth = currentPosition.x + segmentWidth
-
-            if visualLineWidth > maxWidth {
-              // Line is too wide - need to find a break point
-              let currentText = currentLine.string
-
-              // Use Unicode-aware line breaking with number protection
-              // IMPORTANT: Use remaining width, not full maxWidth, because currentPosition.x
-              // may be > 0 if we've already rendered segments on this visual line
-              let remainingWidth = max(0, maxWidth - currentPosition.x)
-              if let breakIndex = findBestBreakPoint(
-                in: currentText, font: styleFont.ctFont, maxWidth: remainingWidth)
-              {
-                // Split the line at the suggested break point
-                let breakOffset = currentText.distance(from: currentText.startIndex, to: breakIndex)
-
-                // Create attributed string for the first line
-                let firstLine = NSMutableAttributedString(
-                  string: String(currentText.prefix(breakOffset)))
-                firstLine.addAttribute(
-                  kCTFontAttributeName as NSAttributedString.Key, value: styleFont.ctFont as Any,
-                  range: NSMakeRange(0, firstLine.length))
-
-                // Check if first line still exceeds remaining width - need to find earlier break point
-                let firstLineCT = CTLineCreateWithAttributedString(firstLine)
-                let firstLineWidth = CGFloat(CTLineGetTypographicBounds(firstLineCT, nil, nil, nil))
-
-                if firstLineWidth > remainingWidth {
-                  // Need to break earlier - find previous break point
-                  let firstLineText = firstLine.string
-                  if let earlierBreakIndex = findBestBreakPoint(
-                    in: firstLineText, font: styleFont.ctFont, maxWidth: remainingWidth)
-                  {
-                    let earlierOffset = firstLineText.distance(
-                      from: firstLineText.startIndex, to: earlierBreakIndex)
-                    let earlierLine = NSMutableAttributedString(
-                      string: String(firstLineText.prefix(earlierOffset)))
-                    earlierLine.addAttribute(
-                      kCTFontAttributeName as NSAttributedString.Key,
-                      value: styleFont.ctFont as Any, range: NSMakeRange(0, earlierLine.length))
-
-                    // Flush the earlier line
-                    currentLine = earlierLine
-                    currentAtoms = []  // Approximate - we're splitting
-                    self.addDisplayLine()
-
-                    // Reset optimization flag after line break
-                    remainingContentFits = false
-
-                    // Calculate dynamic line height and move down for new line
-                    let lineHeight = calculateCurrentLineHeight()
-                    currentPosition.y -= lineHeight
-                    currentPosition.x = 0
-                    currentLineStartIndex = displayAtoms.count
-
-                    // Remaining text includes everything after the earlier break
-                    let remainingText =
-                      String(firstLineText.suffix(from: earlierBreakIndex))
-                      + String(currentText.suffix(from: breakIndex))
-                    currentLine = NSMutableAttributedString(string: remainingText)
-                    currentAtoms = []
-                    currentLineIndexRange = NSMakeRange(NSNotFound, NSNotFound)
-                  }
-                } else {
-                  // First line fits - proceed with normal wrapping
-                  // Keep track of atoms that belong to the first line
-                  let firstLineAtoms = currentAtoms
-
-                  // Flush the first line
-                  currentLine = firstLine
-                  currentAtoms = firstLineAtoms
-                  self.addDisplayLine()
-
-                  // Reset optimization flag after line break
-                  remainingContentFits = false
-
-                  // Calculate dynamic line height and move down for new line
-                  let lineHeight = calculateCurrentLineHeight()
-                  currentPosition.y -= lineHeight
-                  currentPosition.x = 0
-                  currentLineStartIndex = displayAtoms.count
-
-                  // Start the new line with the content after the break
-                  let remainingText = String(currentText.suffix(from: breakIndex))
-                  currentLine = NSMutableAttributedString(string: remainingText)
-
-                  // Reset atom list for new line
-                  currentAtoms = []
-                  currentLineIndexRange = NSMakeRange(NSNotFound, NSNotFound)
-                }
-              }
-              // If no break point found, let it overflow (better than breaking mid-word)
-            }
-          }
-
-          // add the atom to the current range
-          if currentLineIndexRange.location == NSNotFound {
-            currentLineIndexRange = atom.indexRange
-          } else {
-            currentLineIndexRange.length += atom.indexRange.length
-          }
-          // add the fused atoms
-          if !atom.fusedAtoms.isEmpty {
-            currentAtoms.append(contentsOf: atom.fusedAtoms)  //.addObjectsFromArray:atom.fusedAtoms)
-          } else {
-            currentAtoms.append(atom)
-          }
-
-          // add super scripts || subscripts
-          if atom.`subscript` != nil || atom.superscript != nil {
-            // stash the existing line
-            // We don't check currentLine.length here since we want to allow empty lines with super/sub scripts.
-            let line = self.addDisplayLine()
-            var delta = CGFloat(0)
-            if !atom.nucleus.isEmpty {
-              // Use the italic correction of the last character.
-              let index = atom.nucleus.index(before: atom.nucleus.endIndex)
-              let glyph = self.findGlyphForCharacterAtIndex(index, inString: atom.nucleus)
-              delta = styleFont.metrics.italicCorrection(forGlyph: glyph)
-            }
-            if delta > 0 && atom.`subscript` == nil {
-              // Add a kern of delta
-              currentPosition.x += delta
-            }
-            self.makeScripts(
-              atom, display: line, index: UInt(NSMaxRange(atom.indexRange) - 1), delta: delta)
-          }
-        }  // switch
-        lastType = atom.type
-        prevNode = atom
-      }  // node loop
       if currentLine.length > 0 {
         self.addDisplayLine()
       }
-      if spaced && lastType != nil {
+      separateCurrentLine()
+
+      if spaced, let previousType {
         // If spaced then add an interelement space between the last type and close
-        let display = displayAtoms.last
-        let interElementSpace = self.getInterElementSpace(lastType, right: .close)
-        display?.width += interElementSpace
+        displayAtoms.last?.width += self.getInterElementSpace(previousType, right: .close)
+      }
+    }
+
+    // Adds an atom to the current line, whether it fits or not.
+    private func layOut(_ atom: Atom, at index: Int, after previousType: AtomType?) {
+      switch atom.type {
+      case .ordinary, .binaryOperator, .relation, .open, .close, .placeholder, .punctuation:
+        layOutText(atom, after: previousType)
+        return
+      default:
+        break
+      }
+
+      // stash the existing layout
+      if currentLine.length > 0 {
+        self.addDisplayLine()
+      }
+
+      let display: DisplayNode?
+      var hasScripts = atom.`subscript` != nil || atom.superscript != nil
+
+      switch atom.type {
+      case .space:
+        // The space at a line break goes away
+        if !isAtLineBreak {
+          currentPosition.x += (atom as! Space).amount * styleFont.metrics.mathUnit
+        }
+        return
+
+      case .style:
+        self.style = (atom as! Style).level
+        return
+
+      case .largeOperator:
+        // makeLargeOp sets position, advances currentPosition.x, and adds scripts
+        self.addInterElementSpace(previousType, currentType: atom.type)
+        if let display = self.makeLargeOp(atom as? LargeOperator) {
+          displayAtoms.append(display)
+        }
+        return
+
+      case .color:
+        display = wrappedDisplay(at: index) {
+          let color = atom as! Color
+          let display = Typesetter.createLineForMathList(
+            color.innerList, font: font, style: style, cramped: cramped, maxWidth: maxWidth)
+          display?.localTextColor = CGColor.fromHexString(color.colorString)
+          return display
+        }
+
+      case .textColor:
+        display = wrappedDisplay(at: index) {
+          let color = atom as! TextColor
+          let display = Typesetter.createLineForMathList(
+            color.innerList, font: font, style: style, cramped: cramped, maxWidth: maxWidth)
+          display?.localTextColor = CGColor.fromHexString(color.colorString)
+          return display
+        }
+
+      case .colorBox:
+        display = wrappedDisplay(at: index) {
+          let colorBox = atom as! ColorBox
+          let display = Typesetter.createLineForMathList(
+            colorBox.innerList, font: font, style: style, cramped: cramped, maxWidth: maxWidth)
+          display?.localBackgroundColor = CGColor.fromHexString(colorBox.colorString)
+          return display
+        }
+
+      case .inner:
+        display = wrappedDisplay(at: index) {
+          let inner = atom as! Inner
+          if inner.leftBoundary != nil || inner.rightBoundary != nil {
+            return self.makeLeftRight(inner, maxWidth: maxWidth)
+          }
+          return Typesetter.createLineForMathList(
+            inner.innerList, font: font, style: style, cramped: cramped, maxWidth: maxWidth)
+        }
+
+      case .radical:
+        let radical = atom as! Radical
+        let displayRadical = self.makeRadical(radical.radicand, range: radical.indexRange)
+        if radical.degree != nil {
+          // add the degree to the radical
+          let degree = Typesetter.createLineForMathList(
+            radical.degree, font: font, style: .scriptOfScript)
+          displayRadical?.setDegree(degree, fontMetrics: styleFont.metrics)
+        }
+        display = displayRadical
+
+      case .fraction:
+        display = self.makeFraction(atom as? Fraction)
+
+      case .underline:
+        display = self.makeUnderline(atom as? Underline)
+
+      case .overline:
+        display = self.makeOverline(atom as? Overline)
+
+      case .accent:
+        let accent = atom as? Accent
+        display = self.makeAccent(accent)
+        if self.isSingleCharAccentee(accent) {
+          // makeAccent puts the scripts on the accentee
+          hasScripts = false
+        }
+
+      case .table:
+        display = self.makeTable(atom as? Table)
+
+      default:
+        // Preprocessing removes numbers, variables and unary operators, and a boundary is never
+        // inside a list.
+        assertionFailure("A \(atom.type) atom should never show here.")
+        return
+      }
+
+      guard let display else { return }
+
+      // Radicals, accents, underlines and overlines are considered as Ord in rule 16.
+      self.addInterElementSpace(
+        previousType, currentType: Self.spacingType(of: atom, at: .leading))
+      display.position = currentPosition
+      displayAtoms.append(display)
+      currentPosition.x += display.width
+
+      if hasScripts {
+        self.makeScripts(
+          atom, display: display, index: UInt(atom.indexRange.location), delta: 0)
+      }
+    }
+
+    private func wrappedDisplay(at index: Int, make: () -> DisplayNode?) -> DisplayNode? {
+      if let display = wrappedDisplays[index] {
+        return display
+      }
+      let display = make()
+      wrappedDisplays[index] = display
+      return display
+    }
+
+    // Adds the character or characters of an atom to the current line. Text that doesn't fit goes on
+    // on the next lines.
+    private func layOutText(_ atom: Atom, after previousType: AtomType?) {
+      if let previousType {
+        let interElementSpace = self.getInterElementSpace(previousType, right: atom.type)
+        if currentLine.length > 0 {
+          if interElementSpace > 0 {
+            // add a kerning of that space to the previous character
+            currentLine.addAttribute(
+              kCTKernAttributeName as NSAttributedString.Key,
+              value: NSNumber(floatLiteral: interElementSpace),
+              range: currentLine.mutableString.rangeOfComposedCharacterSequence(
+                at: currentLine.length - 1))
+          }
+        } else {
+          // increase the space
+          currentPosition.x += interElementSpace
+        }
+      }
+
+      let textStart = currentLine.length
+      // The space at a line break goes away
+      let text = isAtLineBreak ? String(atom.nucleus.drop(while: \.isBreakingSpace)) : atom.nucleus
+      if atom.type == .placeholder {
+        let color = Typesetter.placeholderColor
+        currentLine.append(
+          NSAttributedString(
+            string: text,
+            attributes: [kCTForegroundColorAttributeName as NSAttributedString.Key: color]
+          ))
+      } else {
+        currentLine.append(NSAttributedString(string: text))
+      }
+
+      // add the atom to the current range
+      if currentLineIndexRange.location == NSNotFound {
+        currentLineIndexRange = atom.indexRange
+      } else {
+        currentLineIndexRange.length += atom.indexRange.length
+      }
+      // add the fused atoms
+      let atoms = atom.fusedAtoms.isEmpty ? [atom] : atom.fusedAtoms
+      currentAtoms.append(contentsOf: atoms)
+
+      if maxWidth > 0 {
+        wrapText(
+          from: textStart, of: atoms, in: atom.indexRange, scriptsWidth: scriptsWidth(of: atom))
+      }
+
+      // add super scripts || subscripts
+      if atom.`subscript` != nil || atom.superscript != nil {
+        // stash the existing line
+        // We don't check currentLine.length here since we want to allow empty lines with super/sub scripts.
+        let line = self.addDisplayLine()
+        var delta = CGFloat(0)
+        if !atom.nucleus.isEmpty {
+          // Use the italic correction of the last character.
+          let index = atom.nucleus.index(before: atom.nucleus.endIndex)
+          let glyph = self.findGlyphForCharacterAtIndex(index, inString: atom.nucleus)
+          delta = styleFont.metrics.italicCorrection(forGlyph: glyph)
+        }
+        if delta > 0 && atom.`subscript` == nil {
+          // Add a kern of delta
+          currentPosition.x += delta
+        }
+        self.makeScripts(
+          atom, display: line, index: UInt(NSMaxRange(atom.indexRange) - 1), delta: delta)
       }
     }
 
     // MARK: - Unicode-aware Line Breaking
 
-    // Find the best break point using Core Text, with conservative number protection
-    func findBestBreakPoint(in text: String, font: CTFont, maxWidth: CGFloat) -> String.Index? {
-      let attributes: [NSAttributedString.Key: Any] = [
-        kCTFontAttributeName as NSAttributedString.Key: font
-      ]
-      let attrString = NSAttributedString(string: text, attributes: attributes)
-      let typesetter = CTTypesetterCreateWithAttributedString(attrString as CFAttributedString)
-      let suggestedBreak = CTTypesetterSuggestLineBreak(typesetter, 0, Double(maxWidth))
+    // Moves the end of the current line to new lines for as long as the line is too wide, breaking it
+    // after `textStart` only: what comes before that are other atoms, which have breakpoints.
+    private func wrapText(
+      from textStart: Int, of atoms: [Atom], in range: NSRange, scriptsWidth: CGFloat
+    ) {
+      var textStart = textStart
 
-      guard suggestedBreak > 0 else {
-        return nil
+      while currentPosition.x + currentTextWidth() + scriptsWidth > maxWidth,
+        let offset = findBreakOffset(after: textStart, scriptsWidth: scriptsWidth)
+      {
+        let rest = currentLine.attributedSubstring(
+          from: NSMakeRange(offset, currentLine.length - offset))
+        currentLine.deleteCharacters(in: NSMakeRange(offset, currentLine.length - offset))
+        startNewLine()
+
+        currentLine = NSMutableAttributedString(attributedString: rest)
+        currentAtoms = atoms
+        currentLineIndexRange = range
+        textStart = 0
+      }
+    }
+
+    // Find where to break the text of the current line using Core Text, with conservative number
+    // protection. Returns a UTF-16 offset, or nil if there is no place to break it.
+    private func findBreakOffset(after textStart: Int, scriptsWidth: CGFloat) -> Int? {
+      let availableWidth = maxWidth - currentPosition.x
+      guard availableWidth > 0 else { return nil }
+
+      let typesetter = CTTypesetterCreateWithAttributedString(currentLineWithFont())
+      var offset = CTTypesetterSuggestLineBreak(typesetter, 0, Double(availableWidth))
+      if offset >= currentLine.length {
+        // Only the scripts don't fit, so the last word has to go with them.
+        offset = CTTypesetterSuggestLineBreak(
+          typesetter, 0, Double(max(0, availableWidth - scriptsWidth)))
       }
 
-      // IMPORTANT: CTTypesetterSuggestLineBreak returns a UTF-16 code unit offset,
-      // but Swift String.Index works with Unicode extended grapheme clusters.
-      // We must convert from UTF-16 space to String.Index properly to avoid
-      // breaking in the middle of Unicode characters (like "é" in "équivaut").
-
-      // Convert UTF-16 offset to String.Index
-      guard
-        let utf16Index = text.utf16.index(
-          text.utf16.startIndex, offsetBy: suggestedBreak, limitedBy: text.utf16.endIndex),
-        let breakIndex = String.Index(utf16Index, within: text)
+      // CTTypesetterSuggestLineBreak returns a UTF-16 code unit offset, but Swift String.Index works
+      // with Unicode extended grapheme clusters. We must convert it to avoid breaking in the middle
+      // of a character.
+      let text = currentLine.string
+      guard offset > textStart, offset < currentLine.length,
+        var breakIndex = String.Index(
+          text.utf16.index(text.utf16.startIndex, offsetBy: offset), within: text)
       else {
         return nil
       }
 
-      // Conservative check: verify we're not breaking within a number
-      if isBreakingSafeForNumbers(text: text, breakIndex: breakIndex) {
-        return breakIndex
+      if !isBreakingSafeForNumbers(text: text, breakIndex: breakIndex)
+        || isBreakingWord(text: text, breakIndex: breakIndex)
+      {
+        // Go back to the space before the number. Core Text only breaks a word when there is no
+        // other place, so there won't be any for those, and it's better to let them stick out.
+        guard let spaceIndex = text[..<breakIndex].lastIndex(where: \.isBreakingSpace) else {
+          return nil
+        }
+        breakIndex = text.index(after: spaceIndex)
       }
 
-      // If the suggested break would split a number, find the previous safe break point
-      return findPreviousSafeBreak(in: text, before: breakIndex)
+      let breakOffset = text.utf16.distance(from: text.utf16.startIndex, to: breakIndex)
+      return breakOffset > textStart ? breakOffset : nil
+    }
+
+    // Check if breaking at this index would split a word
+    private func isBreakingWord(text: String, breakIndex: String.Index) -> Bool {
+      guard breakIndex > text.startIndex && breakIndex < text.endIndex else {
+        return false
+      }
+      return text[text.index(before: breakIndex)].isPartOfWord && text[breakIndex].isPartOfWord
     }
 
     // Check if breaking at this index would split a number
@@ -1662,122 +1126,6 @@ extension Math {
       }
 
       return true  // Safe to break
-    }
-
-    // Find previous safe break point before the given index
-    func findPreviousSafeBreak(in text: String, before breakIndex: String.Index) -> String.Index? {
-      var currentIndex = breakIndex
-
-      // Walk backwards to find a space or safe break
-      while currentIndex > text.startIndex {
-        currentIndex = text.index(before: currentIndex)
-
-        // Prefer breaking at whitespace (safest option)
-        if text[currentIndex].isWhitespace {
-          return text.index(after: currentIndex)  // Break after the space
-        }
-
-        // Check if this would be safe
-        if isBreakingSafeForNumbers(text: text, breakIndex: currentIndex) {
-          return currentIndex
-        }
-      }
-
-      return nil
-    }
-
-    // Check if the current line exceeds maxWidth and break if needed
-    func checkAndBreakLine() {
-      guard maxWidth > 0 && currentLine.length > 0 else { return }
-
-      // Measure the current line width
-      let attrString = currentLine.mutableCopy() as! NSMutableAttributedString
-      attrString.addAttribute(
-        kCTFontAttributeName as NSAttributedString.Key, value: styleFont.ctFont as Any,
-        range: NSMakeRange(0, attrString.length))
-      let ctLine = CTLineCreateWithAttributedString(attrString)
-      let lineWidth = CGFloat(CTLineGetTypographicBounds(ctLine, nil, nil, nil))
-
-      guard lineWidth > maxWidth else { return }
-
-      // Line is too wide - need to find a break point
-      let currentText = currentLine.string
-
-      // Use Unicode-aware line breaking with number protection
-      if let breakIndex = findBestBreakPoint(
-        in: currentText, font: styleFont.ctFont, maxWidth: maxWidth)
-      {
-        // Split the line at the suggested break point
-        let breakOffset = currentText.distance(from: currentText.startIndex, to: breakIndex)
-
-        // Create attributed string for the first line
-        let firstLine = NSMutableAttributedString(string: String(currentText.prefix(breakOffset)))
-        firstLine.addAttribute(
-          kCTFontAttributeName as NSAttributedString.Key, value: styleFont.ctFont as Any,
-          range: NSMakeRange(0, firstLine.length))
-
-        // Check if first line still exceeds maxWidth - need to find earlier break point
-        let firstLineCT = CTLineCreateWithAttributedString(firstLine)
-        let firstLineWidth = CGFloat(CTLineGetTypographicBounds(firstLineCT, nil, nil, nil))
-
-        if firstLineWidth > maxWidth {
-          // Need to break earlier - find previous break point
-          let firstLineText = firstLine.string
-          if let earlierBreakIndex = findBestBreakPoint(
-            in: firstLineText, font: styleFont.ctFont, maxWidth: maxWidth)
-          {
-            let earlierOffset = firstLineText.distance(
-              from: firstLineText.startIndex, to: earlierBreakIndex)
-            let earlierLine = NSMutableAttributedString(
-              string: String(firstLineText.prefix(earlierOffset)))
-            earlierLine.addAttribute(
-              kCTFontAttributeName as NSAttributedString.Key, value: styleFont.ctFont as Any,
-              range: NSMakeRange(0, earlierLine.length))
-
-            // Flush the earlier line
-            currentLine = earlierLine
-            currentAtoms = []
-            self.addDisplayLine()
-
-            // Calculate dynamic line height and move down for new line
-            let lineHeight = calculateCurrentLineHeight()
-            currentPosition.y -= lineHeight
-            currentPosition.x = 0
-            currentLineStartIndex = displayAtoms.count
-
-            // Remaining text includes everything after the earlier break
-            let remainingText =
-              String(firstLineText.suffix(from: earlierBreakIndex))
-              + String(currentText.suffix(from: breakIndex))
-            currentLine = NSMutableAttributedString(string: remainingText)
-            currentAtoms = []
-            currentLineIndexRange = NSMakeRange(NSNotFound, NSNotFound)
-            return
-          }
-        }
-
-        // Keep track of atoms that belong to the first line
-        let firstLineAtoms = currentAtoms
-
-        // Flush the first line
-        currentLine = firstLine
-        currentAtoms = firstLineAtoms
-        self.addDisplayLine()
-
-        // Calculate dynamic line height and move down for new line
-        let lineHeight = calculateCurrentLineHeight()
-        currentPosition.y -= lineHeight
-        currentPosition.x = 0
-        currentLineStartIndex = displayAtoms.count
-
-        // Start the new line with the content after the break
-        let remainingText = String(currentText.suffix(from: breakIndex))
-        currentLine = NSMutableAttributedString(string: remainingText)
-
-        // Reset atom list for new line
-        currentAtoms = []
-        currentLineIndexRange = NSMakeRange(NSNotFound, NSNotFound)
-      }
     }
 
     @discardableResult
@@ -1839,7 +1187,8 @@ extension Math {
       let spaceArray = getInterElementSpaces()[Int(leftIndex)]
       let spaceTypeObj = spaceArray[Int(rightIndex)]
       let spaceType = spaceTypeObj
-      assert(spaceType != .invalid, "Invalid space between \(left) and \(right)")
+      // An operator next to the edge of a `\textcolor` can lead to an invalid combination, as the
+      // atoms on both sides are finalized separately. There's no space between those.
 
       let spaceMultipler = self.getSpacingInMu(spaceType)
       if spaceMultipler > 0 {
@@ -2105,6 +1454,11 @@ extension Math {
       display.denominatorDown = denominatorShiftDown
       display.lineThickness = barThickness
       display.linePosition = barLocation
+      switch frac!.alignment {
+      case "l": display.numeratorAlignment = .left
+      case "r": display.numeratorAlignment = .right
+      default: display.numeratorAlignment = .center
+      }
       if frac!.leftDelimiter.isEmpty && frac!.rightDelimiter.isEmpty {
         return display
       } else {
@@ -2283,12 +1637,15 @@ extension Math {
       return display
     }
 
+    static let maximumExtenders = 1000
+
     func constructGlyphWithParts(
       _ parts: [FontMetrics.GlyphPart], glyphHeight: CGFloat, glyphs: inout [UInt16],
       offsets: inout [CGFloat], height: inout CGFloat
     ) {
-      // Loop forever until the glyph height is valid
-      for numExtenders in 0..<Int.max {
+      // Add extenders until the glyph is high enough. If the parts don't add up to that, which can only
+      // be due to the font, use what we have at the limit.
+      for numExtenders in 0...Self.maximumExtenders {
         var glyphsRv = [UInt16]()
         var offsetsRv = [CGFloat]()
 
@@ -2326,7 +1683,7 @@ extension Math {
         }
         let minHeight = minOffset + prev!.fullAdvance
         let maxHeight = minHeight + maxDelta * CGFloat(glyphsRv.count - 1)
-        if minHeight >= glyphHeight {
+        if minHeight >= glyphHeight || numExtenders == Self.maximumExtenders {
           // we are done
           glyphs = glyphsRv
           offsets = offsetsRv
@@ -2491,12 +1848,41 @@ extension Math {
         inner!.leftBoundary != nil || inner!.rightBoundary != nil,
         "Inner should have a boundary to call this function")
 
+      let display = self.makeLeftRight(inner, contentWidth: 0)
+      if maxWidth <= 0 || display!.width <= maxWidth {
+        return display
+      }
+
+      // The delimiters take part of the width. How much depends on their height, and that depends on
+      // how the content wraps, so leave room for the widest ones.
+      let contentWidth =
+        maxWidth - self.maximumWidth(ofBoundary: inner!.leftBoundary)
+        - self.maximumWidth(ofBoundary: inner!.rightBoundary)
+      return contentWidth > 0 ? self.makeLeftRight(inner, contentWidth: contentWidth) : display
+    }
+
+    private func maximumWidth(ofBoundary boundary: Atom?) -> CGFloat {
+      guard let delimiter = boundary?.nucleus, !delimiter.isEmpty else { return 0 }
+      let glyph = self.findGlyphForCharacterAtIndex(delimiter.startIndex, inString: delimiter)
+      var glyphs = styleFont.metrics.verticalVariants(forGlyph: glyph)
+      glyphs.append(contentsOf: styleFont.metrics.verticalAssembly(forGlyph: glyph).map(\.glyph))
+      var advances = [CGSize](repeating: .zero, count: glyphs.count)
+      CTFontGetAdvancesForGlyphs(styleFont.ctFont, .horizontal, glyphs, &advances, glyphs.count)
+      return advances.map(\.width).max() ?? 0
+    }
+
+    private func makeLeftRight(_ inner: Inner?, contentWidth: CGFloat) -> DisplayNode? {
       let innerListDisplay = Typesetter.createLineForMathList(
         inner!.innerList, font: font, style: style, cramped: cramped, spaced: true,
-        maxWidth: maxWidth)
+        maxWidth: contentWidth)
       let axisHeight = styleFont.metrics.axisHeight
+      let ascent = innerListDisplay!.ascent
+      let descent = innerListDisplay!.descent
+      // Center content that wraps around the axis, as if it were a table. If the first line were on
+      // the baseline, the delimiters would stick out above it as far as they go down.
+      let shiftUp = contentWidth > 0 ? axisHeight - (ascent - descent) / 2 : 0
       // delta is the max distance from the axis
-      let delta = max(innerListDisplay!.ascent - axisHeight, innerListDisplay!.descent + axisHeight)
+      let delta = max(ascent + shiftUp - axisHeight, descent - shiftUp + axisHeight)
       let d1 = (delta / 500) * Typesetter.kDelimiterFactor  // This represents atleast 90% of the formula
       let d2 = 2 * delta - Typesetter.kDelimiterShortfallPoints  // This represents a shortfall of 5pt
       // The size of the delimiter glyph should cover at least 90% of the formula or
@@ -2513,7 +1899,7 @@ extension Math {
         innerElements.append(leftGlyph!)
       }
 
-      innerListDisplay!.position = position
+      innerListDisplay!.position = CGPoint(x: position.x, y: shiftUp)
       position.x += innerListDisplay!.width
       innerElements.append(innerListDisplay!)
 
@@ -2584,7 +1970,7 @@ extension Math {
       let overDisplay = DisplayLine(
         inner: innerListDisplay, position: currentPosition, range: over!.indexRange)
       overDisplay.lineShiftUp = innerListDisplay!.ascent + styleFont.metrics.overbarVerticalGap
-      overDisplay.lineThickness = styleFont.metrics.underbarRuleThickness
+      overDisplay.lineThickness = styleFont.metrics.overbarRuleThickness
       overDisplay.ascent =
         innerListDisplay!.ascent + styleFont.metrics.overbarVerticalGap
         + styleFont.metrics.overbarRuleThickness + styleFont.metrics.overbarExtraAscender
@@ -2625,7 +2011,8 @@ extension Math {
         // use the center of the accentee
         accenteeAdjustment = width / 2
       } else {
-        let innerAtom = accent.innerList!.atoms[0]
+        // The glyph depends on the font style, which preprocessing applies
+        let innerAtom = Self.preprocessMathList(accent.innerList)[0]
         let accenteeGlyph = self.findGlyphForCharacterAtIndex(
           innerAtom.nucleus.index(innerAtom.nucleus.endIndex, offsetBy: -1),
           inString: innerAtom.nucleus)
@@ -2712,17 +2099,16 @@ extension Math {
       if self.isSingleCharAccentee(accent)
         && (accent!.`subscript` != nil || accent!.superscript != nil)
       {
-        // Attach the super/subscripts to the accentee instead of the accent.
-        let innerAtom = accent!.innerList!.atoms[0]
-        innerAtom.superscript = accent!.superscript
-        innerAtom.`subscript` = accent!.`subscript`
-        accent?.superscript = nil
-        accent?.`subscript` = nil
+        // Attach the super/subscripts to the accentee instead of the accent. This takes a copy, as
+        // the accent is laid out again if it doesn't fit on the line.
+        let innerList = AtomList(accent!.innerList!)
+        innerList.atoms[0].superscript = accent!.superscript
+        innerList.atoms[0].`subscript` = accent!.`subscript`
         // Remake the accentee (now with sub/superscripts)
         // Note: Latex adjusts the heights in case the height of the char is different in non-cramped mode. However this shouldn't be the case since cramping
         // only affects fractions and superscripts. We skip adjusting the heights.
         accentee = Typesetter.createLineForMathList(
-          accent!.innerList, font: font, style: style, cramped: cramped)
+          innerList, font: font, style: style, cramped: cramped)
       }
 
       let display = DisplayAccent(

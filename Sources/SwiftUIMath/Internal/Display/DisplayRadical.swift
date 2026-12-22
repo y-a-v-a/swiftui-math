@@ -7,6 +7,9 @@ extension Math {
     var degree: DisplayList?
     var radicalGlyph: DisplayNode?
 
+    /// The position of the degree relative to this node.
+    private var degreeOffset: CGPoint = .zero
+
     var radicalShift: CGFloat = 0
     var topKern: CGFloat = 0
     var lineThickness: CGFloat = 0
@@ -33,13 +36,21 @@ extension Math {
       }
       radicalShift = shift
 
-      degree.position = CGPoint(x: position.x + kernBefore, y: position.y + raise)
+      degreeOffset = CGPoint(x: kernBefore, y: raise)
       width = shift + (radicalGlyph?.width ?? 0) + (radicand?.width ?? 0)
+      updateDegreePosition()
       updateRadicandPosition()
     }
 
     override var position: CGPoint {
-      didSet { updateRadicandPosition() }
+      didSet {
+        updateDegreePosition()
+        updateRadicandPosition()
+      }
+    }
+
+    private func updateDegreePosition() {
+      degree?.position = CGPoint(x: position.x + degreeOffset.x, y: position.y + degreeOffset.y)
     }
 
     func updateRadicandPosition() {

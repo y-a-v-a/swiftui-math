@@ -77,4 +77,24 @@ extension Character {
   }
 
   var isGreekSymbol: Bool { self.greekSymbolOrder != nil }
+
+  /// Whether a line can break after this space, unlike a no-break space.
+  var isBreakingSpace: Bool {
+    self.isWhitespace && !["\u{00A0}", "\u{2007}", "\u{202F}"].contains(self)
+  }
+
+  /// Whether a line can't break between this character and another one like it. That's true for
+  /// letters and digits, except in scripts that don't put spaces between words.
+  var isPartOfWord: Bool {
+    guard self.isLetter || self.isNumber, let scalar = self.unicodeScalars.first else {
+      return false
+    }
+    switch scalar.value {
+    case 0x0E00...0x0EFF, 0x1000...0x109F, 0x1780...0x17FF,  // Thai, Lao, Myanmar, Khmer
+      0x2E80...0x9FFF, 0xAC00...0xD7AF, 0xF900...0xFAFF, 0x20000...0x3FFFF:  // CJK
+      return false
+    default:
+      return true
+    }
+  }
 }
