@@ -143,6 +143,20 @@ struct ParserRegressionTests {
     #expect(nuclei(try parse("\\text {if} x")) == "ifx")
   }
 
+  // No-break, figure, narrow no-break, thin and em space
+  @Test(arguments: ["\u{00A0}", "\u{2007}", "\u{202F}", "\u{2009}", "\u{2003}"])
+  func textKeepsSpecialSpaces(space: String) throws {
+    for command in ["text", "textbf"] {
+      #expect(nuclei(try parse("\\\(command){1\(space)000}")) == "1\(space)000")
+      #expect(nuclei(try parse("\\\(command){a \(space)b}")) == "a \(space)b")
+    }
+  }
+
+  @Test
+  func textCollapsesPlainSpaces() throws {
+    #expect(nuclei(try parse("\\text{a \t\n  b}")) == "a b")
+  }
+
   @Test
   func mathAfterTextIsMathAgain() throws {
     let list = try parse("\\text{a b} - c")

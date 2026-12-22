@@ -610,9 +610,9 @@ extension Math {
         return Atom(type: .variable, nucleus: String(ch))
       case "0"..."9" where ch.isASCII, ".":
         return Atom(type: .number, nucleus: String(ch))
-      case "~", "\u{00A0}":
+      case "~":
         return Atom(type: .ordinary, nucleus: "\u{00A0}")
-      case _ where ch.isWhitespace:
+      case _ where ch.isCollapsibleSpace:
         return Atom(type: .ordinary, nucleus: " ")
       default:
         // The other styles only have unaccented letters, so the accent goes on a styled letter.

@@ -114,6 +114,18 @@ struct LineBreakingTests {
     #expect(lines.joined(separator: " ") == text)
   }
 
+  @Test(arguments: ["\u{00A0}", "\u{2007}", "\u{202F}"])
+  func textDoesntBreakAtANoBreakSpace(space: String) throws {
+    let number = "1\(space)000\(space)000"
+    let text = "a distance of \(number) m is about \(number) steps"
+    for maxWidth in stride(from: CGFloat(80), through: 300, by: 20) {
+      let wrapped = try display("\\text{\(text)}", maxWidth: maxWidth)
+      let lines = wrapped.children.compactMap { ($0 as? Math.DisplayTextRun)?.text }
+      #expect(lines.joined(separator: " ") == text)
+      #expect(lines.joined(separator: "|").components(separatedBy: number).count == 3)
+    }
+  }
+
   // An operator gets its space from kerning, which has to survive the split into lines.
   @Test(arguments: [40, 60, 80, 100, 120, 150] as [CGFloat])
   func operatorsKeepTheirSpacingWhenWrapped(maxWidth: CGFloat) throws {

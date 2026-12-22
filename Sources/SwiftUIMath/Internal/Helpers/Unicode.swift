@@ -78,6 +78,12 @@ extension Character {
 
   var isGreekSymbol: Bool { self.greekSymbolOrder != nil }
 
+  /// Whether this is a plain space, tab or newline. Any number of these in a row counts as a single
+  /// space, unlike the characters for a space of a specific width or one where a line can't break.
+  var isCollapsibleSpace: Bool {
+    self == " " || self == "\t" || self.isNewline
+  }
+
   /// Whether a line can break after this space, unlike a no-break space.
   var isBreakingSpace: Bool {
     self.isWhitespace && !["\u{00A0}", "\u{2007}", "\u{202F}"].contains(self)

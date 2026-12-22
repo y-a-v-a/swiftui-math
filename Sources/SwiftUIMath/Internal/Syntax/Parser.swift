@@ -428,11 +428,10 @@ extension Math {
             }
           }
         } else if isTextMode {
-          if char.isWhitespace && char != "\u{00A0}" {
+          if char.isCollapsibleSpace {
             // The space between a command and its argument isn't part of the text.
             if oneCharOnly { continue }
-            // Any amount of white space counts as a single space.
-            self.skipWhitespace()
+            self.skipCollapsibleSpaces()
           }
           atom = AtomFactory.atom(forTextCharacter: char, fontStyle: currentFontStyle)
         } else {
@@ -1269,8 +1268,8 @@ extension Math {
       }
     }
 
-    mutating func skipWhitespace() {
-      while self.hasCharacters && string[currentCharIndex].isWhitespace {
+    mutating func skipCollapsibleSpaces() {
+      while self.hasCharacters && string[currentCharIndex].isCollapsibleSpace {
         currentCharIndex = string.index(after: currentCharIndex)
       }
     }
